@@ -691,6 +691,21 @@ export function LeadsView({
 
           <button
             type="button"
+            disabled={filtered.length === 0 && selectedIds.size === 0}
+            onClick={() => setPitchModalMode('workflow')}
+            className="px-3 py-2 bg-[#440303] hover:bg-[#690303] disabled:opacity-50 text-white font-bold rounded-lg border border-[#910303]/60 flex items-center gap-1.5 text-xs shadow-xs transition whitespace-nowrap"
+            title="Enrich websites for real email/phone/Instagram/LinkedIn, draft bilingual 4-channel pitches, and schedule follow-up tasks"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-[#FFE2E1]" />
+            <span>
+              {selectedIds.size > 0
+                ? `Save, Enrich & Draft Pitch (${selectedIds.size})`
+                : 'Save, Enrich & Draft Pitch'}
+            </span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setPitchModalMode('templates')}
             className="px-3 py-2 text-xs font-semibold rounded-lg border border-[#D4C2C2] dark:border-[#8C2828] bg-white dark:bg-[#440303] text-[#440303] dark:text-[#FAF4F4] hover:border-[#910303] hover:bg-[#FDF6F6] dark:hover:bg-[#690303] flex items-center gap-1.5 transition"
           >
@@ -1116,7 +1131,7 @@ export function LeadsView({
               className="inline-flex items-center gap-1.5 px-3 py-1 bg-[#440303] hover:bg-[#690303] text-white rounded-lg font-bold transition shadow-xs border border-[#910303]/60"
             >
               <Sparkles className="w-3.5 h-3.5 text-[#FFE2E1]" />
-              Enrich &amp; Draft Pitch
+              Save, Enrich &amp; Draft Pitch
             </button>
 
             <button
@@ -1449,7 +1464,11 @@ export function LeadsView({
         <SaveEnrichDraftModal
           mode={pitchModalMode}
           source="crm"
-          existingLeadIds={Array.from(selectedIds)}
+          existingLeadIds={
+            selectedIds.size > 0
+              ? Array.from(selectedIds)
+              : filtered.map((l) => l.id)
+          }
           onClose={() => setPitchModalMode(null)}
           onCompleted={() => {
             setSelectedIds(new Set());

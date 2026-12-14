@@ -2421,6 +2421,18 @@ protectedApi.post(
       typeof body.instagramDmTemplate === 'string' && body.instagramDmTemplate.trim()
         ? body.instagramDmTemplate.trim().slice(0, 1200)
         : defaultPreset.instagramDmBody;
+    const linkedinDmTemplate =
+      typeof body.linkedinDmTemplate === 'string' && body.linkedinDmTemplate.trim()
+        ? body.linkedinDmTemplate.trim().slice(0, 1800)
+        : defaultPreset.linkedinDmBody;
+    const languageMode: 'english' | 'regional' | 'both' =
+      body.languageMode === 'english' || body.languageMode === 'regional' || body.languageMode === 'both'
+        ? body.languageMode
+        : 'both';
+    const regionalLanguage =
+      typeof body.regionalLanguage === 'string' && body.regionalLanguage.trim()
+        ? (body.regionalLanguage.trim().slice(0, 8) as any)
+        : 'auto';
 
     try {
       const { isPg } = checkStorageEngine();
@@ -2630,15 +2642,18 @@ protectedApi.post(
             emailBodyTemplate,
             whatsappTemplate,
             instagramDmTemplate,
+            linkedinDmTemplate,
+            languageMode,
+            regionalLanguage,
           });
 
           const msgId = `outmsg-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`;
           const enrollment = enrollmentByLeadId.get(crmLeadId);
           const warnings: string[] = [];
           if (!lead.email) {
-            warnings.push('No public email verified on website — use WhatsApp, Instagram DM, or add email before sending.');
+            warnings.push('No public email verified on website — use WhatsApp, Instagram DM, or LinkedIn before sending.');
           }
-          const combinedBody = `${pitch.emailBody}\n\n---\n[WhatsApp Draft]\n${pitch.whatsappBody}\n\n---\n[Instagram DM Draft]\n${pitch.instagramDmBody}`;
+          const combinedBody = `${pitch.emailBody}\n\n---\n[WhatsApp Draft (${pitch.resolvedLanguageLabel})]\n${pitch.whatsappBody}\n\n---\n[Instagram DM Draft (${pitch.resolvedLanguageLabel})]\n${pitch.instagramDmBody}\n\n---\n[LinkedIn DM Draft (${pitch.resolvedLanguageLabel})]\n${pitch.linkedinDmBody}`;
 
           ws.messages.unshift({
             id: msgId,
@@ -2707,6 +2722,7 @@ protectedApi.post(
             lead.email ? `Email (${lead.email})` : null,
             lead.phone ? `Phone/WhatsApp (${lead.phone})` : null,
             lead.socialLinks?.instagram ? `Instagram (${lead.socialLinks.instagram})` : null,
+            lead.socialLinks?.linkedin ? `LinkedIn (${lead.socialLinks.linkedin})` : null,
             lead.website ? `Website (${lead.website})` : null,
           ].filter(Boolean);
 
@@ -2745,6 +2761,9 @@ protectedApi.post(
           emailBodyTemplate,
           whatsappTemplate,
           instagramDmTemplate,
+          linkedinDmTemplate,
+          languageMode,
+          regionalLanguage,
         });
         return {
           leadId: persistedIdByIndex[i],
@@ -2801,6 +2820,7 @@ protectedApi.post(
           emailsFound: items.filter((it) => Boolean(it.email)).length,
           phonesFound: items.filter((it) => Boolean(it.phone)).length,
           instagramsFound: items.filter((it) => Boolean(it.instagramUrl)).length,
+          linkedinsFound: items.filter((it) => Boolean(it.linkedinUrl)).length,
           outreachDraftsCreated,
           tasksCreated,
           followUpDueDate: createFollowUpTasks ? dueDateIso : undefined,
