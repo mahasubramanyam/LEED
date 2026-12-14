@@ -13,6 +13,10 @@ import {
   StandardizedConnectorResult,
 } from '../core/types.js';
 import { getCountryByCode } from '../../geo/countries.js';
+import {
+  extractSocialLinkFromWebsiteUrl,
+  isSharedPlatformDomain,
+} from '../../../shared/domainUtils.js';
 
 const PLACES_SEARCH_TEXT_ENDPOINT = 'https://places.googleapis.com/v1/places:searchText';
 const GMP_SOLUTION_ID = 'gmp_mcp_codeassist_v1_aistudio';
@@ -589,11 +593,14 @@ export class GooglePlacesConnector implements IConnector {
     const cCode = (addr.countryCode || fallback.countryCode || 'US').toUpperCase();
     const countryRef = getCountryByCode(cCode);
     const country = addr.country || countryRef?.name || 'International';
-    const city = addr.city || fallback.city || undefined;
-    const region = addr.region || fallback.region || undefined;
+    // Keep the place's real city/region from Google addressComponents instead of stamping
+    // the search fallback onto out-of-city places (e.g. Tiruppur or Hyderabad).
+    const city = addr.city || undefined;
+    const region = addr.region || undefined;
 
     const website = place.websiteUri?.trim() || undefined;
     const domain = normalizeHostDomain(website);
+    const socialFromWebsite = extractSocialLinkFromWebsiteUrl(website);
     const phone = (place.internationalPhoneNumber || place.nationalPhoneNumber || '').trim() || undefined;
 
     const lat = place.location?.latitude;
@@ -605,7 +612,7 @@ export class GooglePlacesConnector implements IConnector {
     const hasWebsite = Boolean(website || domain);
 
     const identifiers: StandardizedConnectorResult['company']['identifiers'] = [];
-    if (domain) {
+    if (domain && !isSharedPlatformDomain(domain)) {
       identifiers.push({
         type: 'DOMAIN',
         value: domain,
@@ -666,13 +673,14 @@ export class GooglePlacesConnector implements IConnector {
         phone,
         emailStatus: 'unavailable',
         address: {
-          street: addr.street || (addr.city ? undefined : place.formattedAddress),
+          street: addr.street || place.formattedAddress || undefined,
           city,
           region,
           postalCode: addr.postalCode,
           country,
           countryCode: cCode,
         },
+        socialLinks: Object.keys(socialFromWebsite).length > 0 ? socialFromWebsite : undefined,
         coordinates: hasCoords ? { lat: lat!, lon: lon! } : undefined,
         industry: categoryName,
         category: categoryName,

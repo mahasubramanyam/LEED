@@ -18,6 +18,7 @@ import {
   Lock,
   Pin,
   SlidersHorizontal,
+  Sparkles,
 } from 'lucide-react';
 import {
   CanonicalLead,
@@ -28,6 +29,7 @@ import {
 } from '../types.ts';
 import { GeoSelector } from './GeoSelector.tsx';
 import { BulkEnrichmentModal } from './BulkEnrichmentModal.tsx';
+import { SaveEnrichDraftModal } from './SaveEnrichDraftModal.tsx';
 import { apiFetch } from '../utils/apiFetch.ts';
 import {
   getUiIdentifierOptions,
@@ -58,9 +60,9 @@ interface LeadsViewProps {
   onSelectLead: (lead: CanonicalLead) => void;
   onCreateLead?: (lead: CanonicalLead) => Promise<void> | void;
   onUpdateLeadStage: (leadId: string, stageId: string) => void;
-  onDeleteLead: (leadId: string) => void;
+  onDeleteLead: (leadId: string) => Promise<void> | void;
   onBatchUpdateStage: (leadIds: string[], stageId: string) => void;
-  onBatchDelete: (leadIds: string[]) => void;
+  onBatchDelete: (leadIds: string[]) => Promise<void> | void;
 }
 
 export function LeadsView({
@@ -92,6 +94,14 @@ export function LeadsView({
   const [isQuerying, setIsQuerying] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [showBulkEnrichModal, setShowBulkEnrichModal] = useState(false);
+  const [pitchModalMode, setPitchModalMode] = useState<'workflow' | 'templates' | null>(null);
+  const [deleteConfirmTarget, setDeleteConfirmTarget] = useState<
+    | { mode: 'batch'; ids: string[] }
+    | { mode: 'single'; id: string; name: string }
+    | null
+  >(null);
+  const [isDeleting, setIsDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   // Phase 13: CRM Segmentation, Saved Views & Private Notes Search
   const [relationshipStatusFilter, setRelationshipStatusFilter] = useState<string>('ALL');
@@ -681,6 +691,15 @@ export function LeadsView({
 
           <button
             type="button"
+            onClick={() => setPitchModalMode('templates')}
+            className="px-3 py-2 text-xs font-semibold rounded-lg border border-[#D4C2C2] dark:border-[#8C2828] bg-white dark:bg-[#440303] text-[#440303] dark:text-[#FAF4F4] hover:border-[#910303] hover:bg-[#FDF6F6] dark:hover:bg-[#690303] flex items-center gap-1.5 transition"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-[#B30303] dark:text-[#FF9492]" />
+            <span>Pitch Templates</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setShowNotesSearch(true)}
             className="px-3 py-2 bg-white dark:bg-[#440303] border border-[#D4C2C2] dark:border-[#8C2828] hover:border-[#910303] hover:bg-[#FDF6F6] dark:hover:bg-[#690303] text-[#440303] dark:text-[#FAF4F4] font-semibold rounded-lg flex items-center gap-1.5 text-xs transition"
             title="Search owner-only private CRM notes"
@@ -1093,6 +1112,15 @@ export function LeadsView({
 
             <button
               type="button"
+              onClick={() => setPitchModalMode('workflow')}
+              className="inline-flex items-center gap-1.5 px-3 py-1 bg-[#440303] hover:bg-[#690303] text-white rounded-lg font-bold transition shadow-xs border border-[#910303]/60"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-[#FFE2E1]" />
+              Enrich &amp; Draft Pitch
+            </button>
+
+            <button
+              type="button"
               onClick={() => setShowBulkEnrichModal(true)}
               className="inline-flex items-center gap-1.5 px-3 py-1 bg-[#B30303] hover:bg-[#910303] text-white rounded-lg font-semibold transition shadow-xs"
             >
@@ -1101,11 +1129,10 @@ export function LeadsView({
             </button>
 
             <button
+              type="button"
               onClick={() => {
-                if (confirm(`Delete ${selectedIds.size} selected leads?`)) {
-                  onBatchDelete(Array.from(selectedIds));
-                  setSelectedIds(new Set());
-                }
+                setDeleteError(null);
+                setDeleteConfirmTarget({ mode: 'batch', ids: Array.from(selectedIds) });
               }}
               className="px-3 py-1 bg-red-600 hover:bg-red-700 text-white rounded-lg font-medium transition"
             >
@@ -1339,10 +1366,14 @@ export function LeadsView({
                             <Layers className="w-3.5 h-3.5" />
                           </button>
                           <button
+                            type="button"
                             onClick={() => {
-                              if (confirm(`Delete lead "${lead.companyName}"?`)) {
-                                onDeleteLead(lead.id);
-                              }
+                              setDeleteError(null);
+                              setDeleteConfirmTarget({
+                                mode: 'single',
+                                id: lead.id,
+                                name: lead.companyName,
+                              });
                             }}
                             className="p-1.5 text-slate-400 hover:text-red-600 rounded hover:bg-slate-100 dark:hover:bg-slate-800 transition"
                             title="Delete Lead"
@@ -1412,6 +1443,110 @@ export function LeadsView({
             fetchQualitySummary();
           }}
         />
+      )}
+
+      {pitchModalMode && (
+        <SaveEnrichDraftModal
+          mode={pitchModalMode}
+          source="crm"
+          existingLeadIds={Array.from(selectedIds)}
+          onClose={() => setPitchModalMode(null)}
+          onCompleted={() => {
+            setSelectedIds(new Set());
+            fetchServerLeads();
+            fetchQualitySummary();
+          }}
+        />
+      )}
+
+      {deleteConfirmTarget && (
+        <div className="fixed inset-0 bg-[#240202]/75 backdrop-blur-xs z-50 flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-[#440303] border border-[#E4DADA] dark:border-[#7A1E1E] rounded-2xl w-full max-w-md overflow-hidden shadow-2xl">
+            <div className="px-5 py-4 border-b border-[#EFE8E8] dark:border-[#7A1E1E] flex items-center justify-between">
+              <div className="flex items-center gap-2 text-[#910303] dark:text-[#FFE2E1]">
+                <Trash2 className="w-4 h-4" />
+                <h3 className="text-sm font-extrabold">
+                  {deleteConfirmTarget.mode === 'batch'
+                    ? `Delete ${deleteConfirmTarget.ids.length} Selected Lead${deleteConfirmTarget.ids.length === 1 ? '' : 's'}?`
+                    : 'Delete Lead?'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={() => setDeleteConfirmTarget(null)}
+                aria-label="Close delete confirmation"
+                className="p-1 rounded-lg text-[#6B5454] dark:text-[#F5DADA] hover:bg-[#FAF6F6] dark:hover:bg-white/10 transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3 text-xs text-[#422F2F] dark:text-[#E6D2D2]">
+              <p>
+                {deleteConfirmTarget.mode === 'batch'
+                  ? `This will permanently remove ${deleteConfirmTarget.ids.length} selected ${deleteConfirmTarget.ids.length === 1 ? 'company' : 'companies'} and their linked CRM notes and activities from your workspace.`
+                  : `This will permanently remove "${deleteConfirmTarget.name}" and its linked CRM notes and activities from your workspace.`}
+              </p>
+
+              {deleteError && (
+                <div className="p-2.5 bg-[#FFF1F1] dark:bg-[#2A0303] border border-[#E52825]/70 rounded-lg text-[#910303] dark:text-[#FFE0DF] font-medium">
+                  {deleteError}
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={isDeleting}
+                  onClick={() => setDeleteConfirmTarget(null)}
+                  className="px-3.5 py-2 bg-white dark:bg-[#240202] border border-[#D4C2C2] dark:border-[#8C2828] text-[#440303] dark:text-[#FAF4F4] hover:border-[#910303] font-semibold rounded-lg transition-colors disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={isDeleting}
+                  onClick={async () => {
+                    setIsDeleting(true);
+                    setDeleteError(null);
+                    try {
+                      if (deleteConfirmTarget.mode === 'batch') {
+                        const idsToRemove = deleteConfirmTarget.ids;
+                        await onBatchDelete(idsToRemove);
+                        const removedSet = new Set(idsToRemove);
+                        setServerLeads((prev) => prev.filter((l) => !removedSet.has(l.id)));
+                        setTotalMatching((prev) => Math.max(0, prev - idsToRemove.length));
+                        setSelectedIds(new Set());
+                      } else {
+                        const idToRemove = deleteConfirmTarget.id;
+                        await onDeleteLead(idToRemove);
+                        setServerLeads((prev) => prev.filter((l) => l.id !== idToRemove));
+                        setTotalMatching((prev) => Math.max(0, prev - 1));
+                        setSelectedIds((prev) => {
+                          const next = new Set(prev);
+                          next.delete(idToRemove);
+                          return next;
+                        });
+                      }
+                      setDeleteConfirmTarget(null);
+                      fetchServerLeads();
+                    } catch (err: unknown) {
+                      setDeleteError(
+                        err instanceof Error ? err.message : 'Failed to delete lead(s).'
+                      );
+                    } finally {
+                      setIsDeleting(false);
+                    }
+                  }}
+                  className="px-4 py-2 bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white font-bold rounded-lg shadow-xs transition-colors"
+                >
+                  {isDeleting ? 'Deleting...' : 'Delete Permanently'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Phase 13: Owner-Only Private Notes Search Modal */}

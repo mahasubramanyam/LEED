@@ -10,6 +10,7 @@ import { formatInternationalAddress } from '../../geo/addressUtils.js';
 import { normalizePhoneNumber } from '../../geo/phoneUtils.js';
 import { normalizeIdentifierValue, validateIdentifier } from '../../identifiers/identifierEngine.js';
 import { canonicalizeIdentifierType } from '../../../shared/identifierRegistry.js';
+import { extractSocialLinkFromWebsiteUrl } from '../../../shared/domainUtils.js';
 import { SourceCategory, StandardizedConnectorResult, VerificationStatus } from './types.js';
 
 export interface NormalizationBatchSummary {
@@ -428,7 +429,11 @@ export function normalizeConnectorResult(result: StandardizedConnectorResult): {
     confidenceSignals,
     sources: [source],
     identifiers: Array.from(identMap.values()),
-    socialLinks: result.company.socialLinks,
+    socialLinks: (() => {
+      const fromWeb = extractSocialLinkFromWebsiteUrl(website);
+      const merged = { ...fromWeb, ...(result.company.socialLinks || {}) };
+      return Object.keys(merged).length > 0 ? merged : undefined;
+    })(),
     webMetadata: mergedWebMeta,
     status: 'new',
     currency: countryRef?.currency || 'USD',

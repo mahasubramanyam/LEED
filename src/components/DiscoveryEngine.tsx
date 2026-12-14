@@ -50,6 +50,7 @@ import {
 } from '../types.js';
 import { apiFetch } from '../utils/apiFetch.ts';
 import { LeadEnrichmentPanel } from './LeadEnrichmentPanel.tsx';
+import { SaveEnrichDraftModal } from './SaveEnrichDraftModal.tsx';
 import {
   EXPANDED_RELATIONSHIP_TYPES,
   ROLE_TAXONOMY_SPECS,
@@ -200,6 +201,10 @@ export const DiscoveryEngine: React.FC<DiscoveryEngineProps> = ({
     details?: string[];
   } | null>(null);
   const [isSaving, setIsSaving] = useState(false);
+  const [quickLaunchModal, setQuickLaunchModal] = useState<{
+    mode: 'workflow' | 'templates';
+    leads: CanonicalLead[];
+  } | null>(null);
 
   const [inspectedCandidate, setInspectedCandidate] = useState<CanonicalLead | null>(null);
   const [isEnrichingId, setIsEnrichingId] = useState<string | null>(null);
@@ -737,21 +742,40 @@ export const DiscoveryEngine: React.FC<DiscoveryEngineProps> = ({
     }
   };
 
-  const handleSaveLeads = async (leadsToSave: CanonicalLead[]) => {
-    if (leadsToSave.length === 0) return;
+  const handleSaveLeads = async (
+    leadsToSave: CanonicalLead[],
+    opts?: { saveAllSession?: boolean; selectedLeadIds?: string[] }
+  ) => {
+    const saveAllSession = Boolean(opts?.saveAllSession && searchId);
+    const explicitIds = opts?.selectedLeadIds && opts.selectedLeadIds.length > 0 ? opts.selectedLeadIds : undefined;
+    if (!saveAllSession && !explicitIds && leadsToSave.length === 0) return;
+
     setIsSaving(true);
     setSaveBanner(null);
 
     try {
+      const payload = saveAllSession
+        ? {
+            searchId,
+            duplicatePolicy,
+          }
+        : explicitIds && searchId
+        ? {
+            searchId,
+            leadIds: explicitIds,
+            duplicatePolicy,
+          }
+        : {
+            searchId: searchId || undefined,
+            leadIds: searchId ? leadsToSave.map((l) => l.id) : undefined,
+            leads: searchId ? undefined : leadsToSave,
+            duplicatePolicy,
+          };
+
       const res = await apiFetch('/api/discovery/save', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          searchId: searchId || undefined,
-          leadIds: searchId ? leadsToSave.map((l) => l.id) : undefined,
-          leads: searchId ? undefined : leadsToSave,
-          duplicatePolicy,
-        }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -761,8 +785,20 @@ export const DiscoveryEngine: React.FC<DiscoveryEngineProps> = ({
       const savedCount = (data.added || 0) + (data.updated || 0) + (data.skipped || 0);
       if (savedCount > 0 && (!data.failed || data.failed === 0)) {
         const newAdded = new Set(addedIds);
-        leadsToSave.forEach((l) => newAdded.add(l.id));
+        if (saveAllSession) {
+          results.forEach((l) => newAdded.add(l.id));
+        } else if (explicitIds) {
+          explicitIds.forEach((id) => newAdded.add(id));
+        } else {
+          leadsToSave.forEach((l) => newAdded.add(l.id));
+        }
+        if (Array.isArray(data.savedLeadIds)) {
+          data.savedLeadIds.forEach((id: string) => newAdded.add(id));
+        }
         setAddedIds(newAdded);
+        if (explicitIds) {
+          setSelectedIds(new Set());
+        }
       }
 
       const details: string[] = [];
@@ -775,15 +811,16 @@ export const DiscoveryEngine: React.FC<DiscoveryEngineProps> = ({
         data.errors.slice(0, 3).forEach((er: any) => details.push(`Row ${er.row}: ${er.error}`));
       }
 
+      const totalProcessed = (data.added || 0) + (data.updated || 0) + (data.skipped || 0);
       setSaveBanner({
         type: data.failed > 0 || data.ambiguousMatches?.length ? 'warning' : 'success',
-        message: `CRM Sync Complete — Added: ${data.added}, Updated: ${data.updated}, Skipped: ${data.skipped}, Failed: ${data.failed || 0}`,
+        message: `CRM Sync Complete (${totalProcessed} processed) — Added: ${data.added}, Updated: ${data.updated}, Skipped: ${data.skipped}, Failed: ${data.failed || 0}`,
         details: details.length > 0 ? details : undefined,
       });
 
       if (onRefreshLeads) onRefreshLeads();
       else if (leadsToSave.length === 1) onAddLeadToCrm(leadsToSave[0]);
-      else onBatchAddLeads(leadsToSave);
+      else if (leadsToSave.length > 1) onBatchAddLeads(leadsToSave);
     } catch (err: unknown) {
       setSaveBanner({
         type: 'error',
@@ -972,6 +1009,14 @@ export const DiscoveryEngine: React.FC<DiscoveryEngineProps> = ({
         ]}
         actions={
           <>
+            <button
+              type="button"
+              onClick={() => setQuickLaunchModal({ mode: 'templates', leads: [] })}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold rounded-lg bg-[#FFE2E1] text-[#690303] hover:bg-white shadow-sm transition-colors"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-[#B30303]" />
+              <span>Pitch Templates</span>
+            </button>
             <button
               type="button"
               onClick={() => setShowUrlInspector((v) => !v)}
@@ -2079,25 +2124,71 @@ export const DiscoveryEngine: React.FC<DiscoveryEngineProps> = ({
             )}
 
             {results.length > 0 && (
-              <button
-                type="button"
-                disabled={isSaving}
-                onClick={() => {
-                  const chosen =
-                    selectedIds.size > 0
-                      ? results.filter((r) => selectedIds.has(r.id))
-                      : results;
-                  handleSaveLeads(chosen);
-                }}
-                className="flex items-center gap-1 px-3 py-1.5 bg-[#B30303] hover:bg-[#910303] text-white text-xs font-semibold rounded-md transition disabled:opacity-50"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>
-                  {selectedIds.size > 0
-                    ? `Save Selected (${selectedIds.size})`
-                    : 'Save Page to CRM'}
-                </span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  disabled={isSaving}
+                  onClick={() => {
+                    const chosen =
+                      selectedIds.size > 0
+                        ? results.filter((r) => selectedIds.has(r.id))
+                        : results;
+                    setQuickLaunchModal({ mode: 'workflow', leads: chosen });
+                  }}
+                  className="flex items-center gap-1.5 px-3 py-1.5 bg-[#440303] hover:bg-[#690303] text-white text-xs font-bold rounded-md border border-[#910303]/60 transition disabled:opacity-50 whitespace-nowrap shrink-0 shadow-xs"
+                  title="Save to CRM, enrich websites for email/phone/Instagram, draft Email/WhatsApp/IG pitches, and create follow-up tasks in one click"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-[#FFE2E1]" />
+                  <span>
+                    {selectedIds.size > 0
+                      ? `Save, Enrich & Draft Pitch (${selectedIds.size})`
+                      : 'Save, Enrich & Draft Pitch'}
+                  </span>
+                </button>
+                {selectedIds.size > 0 ? (
+                  <button
+                    type="button"
+                    disabled={isSaving}
+                    onClick={() => {
+                      const allSelected = Array.from(selectedIds);
+                      const onPage = results.filter((r) => selectedIds.has(r.id));
+                      handleSaveLeads(onPage, { selectedLeadIds: allSelected });
+                    }}
+                    className="flex items-center gap-1 px-3 py-1.5 bg-[#B30303] hover:bg-[#910303] text-white text-xs font-semibold rounded-md transition disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>{`Save Selected (${selectedIds.size})`}</span>
+                  </button>
+                ) : (
+                  <>
+                    {searchId && summaryStats && summaryStats.totalDiscovered > results.length && (
+                      <button
+                        type="button"
+                        disabled={isSaving}
+                        onClick={() => handleSaveLeads(results, { saveAllSession: true })}
+                        className="flex items-center gap-1 px-3 py-1.5 bg-[#B30303] hover:bg-[#910303] text-white text-xs font-bold rounded-md transition disabled:opacity-50 whitespace-nowrap shrink-0"
+                        title={`Save all ${summaryStats.totalDiscovered} discovered businesses across every page to CRM`}
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>{`Save All (${summaryStats.totalDiscovered})`}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={isSaving}
+                      onClick={() => handleSaveLeads(results)}
+                      className={`flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-md transition disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                        searchId && summaryStats && summaryStats.totalDiscovered > results.length
+                          ? 'border border-[#D4C2C2] dark:border-[#8C2828] bg-white dark:bg-[#240202] text-[#440303] dark:text-[#FAF4F4] hover:border-[#910303]'
+                          : 'bg-[#B30303] hover:bg-[#910303] text-white'
+                      }`}
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>{`Save Page (${results.length})`}</span>
+                    </button>
+                  </>
+                )}
+              </>
             )}
           </div>
         </div>
@@ -2902,6 +2993,27 @@ export const DiscoveryEngine: React.FC<DiscoveryEngineProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {quickLaunchModal && (
+        <SaveEnrichDraftModal
+          mode={quickLaunchModal.mode}
+          source="discovery"
+          searchId={searchId || undefined}
+          leads={quickLaunchModal.leads}
+          duplicatePolicy={duplicatePolicy}
+          onClose={() => setQuickLaunchModal(null)}
+          onCompleted={(savedSourceIds) => {
+            if (savedSourceIds.length > 0) {
+              setAddedIds((prev) => {
+                const next = new Set(prev);
+                savedSourceIds.forEach((id) => next.add(id));
+                return next;
+              });
+            }
+            if (onRefreshLeads) onRefreshLeads();
+          }}
+        />
       )}
     </div>
   );

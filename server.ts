@@ -127,6 +127,19 @@ import {
   runSalesAgentConversationTurn,
 } from './server/ai/salesIntelligenceService.js';
 import { registerOutreachRoutes } from './server/outreach/outreachRoutes.js';
+import {
+  createOutreachCampaign,
+  enrollRecipientsInCampaign,
+} from './server/outreach/outreachService.js';
+import {
+  appendOutreachAudit,
+  getOutreachWorkspaceState,
+  saveOutreachWorkspaceState,
+} from './server/outreach/outreachStoreHelper.js';
+import {
+  BUILTIN_PITCH_PRESETS,
+  generateMultiChannelPitch,
+} from './shared/pitchTemplates.js';
 import { registerBiWorkflowRoutes } from './server/bi/biWorkflowRoutes.js';
 import { dispatchWorkflowEvent } from './server/bi/workflowEngine.js';
 import { registerDiagnosticsRoutes } from './server/perf/diagnosticsRoutes.js';
@@ -1701,6 +1714,58 @@ protectedApi.delete('/leads/:id', async (req: Request, res: Response) => {
   }
 });
 
+protectedApi.post('/leads/batch-delete', async (req: Request, res: Response) => {
+  try {
+    const rawIds = req.body?.leadIds;
+    if (!Array.isArray(rawIds) || rawIds.length === 0) {
+      res.status(400).json({ error: 'leadIds array is required.' });
+      return;
+    }
+    const cleanIds = Array.from(
+      new Set(
+        rawIds
+          .map((id: unknown) => (typeof id === 'string' ? id.trim() : ''))
+          .filter(Boolean)
+      )
+    );
+    if (cleanIds.length === 0) {
+      res.status(400).json({ error: 'At least one valid lead ID is required.' });
+      return;
+    }
+    if (cleanIds.length > 500) {
+      res.status(400).json({ error: 'Cannot delete more than 500 leads in a single batch.' });
+      return;
+    }
+
+    const { isPg } = checkStorageEngine();
+    const deletedIds = isPg
+      ? await postgresStorage.deleteLeads(cleanIds)
+      : storage.deleteLeads(cleanIds);
+
+    if (isPg && req.owner && deletedIds.length > 0) {
+      await postgresStorage
+        .recordAuditEvent(
+          'LEADS_BATCH_DELETED',
+          req.owner.email,
+          'lead',
+          deletedIds[0],
+          { deletedCount: deletedIds.length, deletedIds: deletedIds.slice(0, 50) },
+          normalizeClientIp(req)
+        )
+        .catch(() => {});
+    }
+
+    res.json({
+      success: true,
+      deletedCount: deletedIds.length,
+      deletedIds,
+    });
+  } catch (err: unknown) {
+    const msg = sanitizeApiError(err, 'Failed to delete selected leads.');
+    res.status(msg.includes('Database connection unavailable') ? 503 : 500).json({ error: msg });
+  }
+});
+
 // Batch Import from CSV / JSON with row validation and deduplication
 protectedApi.post('/leads/batch-import', createRateLimitMiddleware(importRateLimiter), async (req: Request, res: Response) => {
   const { leads, mode } = req.body || {};
@@ -2302,6 +2367,452 @@ protectedApi.post('/discovery/save', async (req: Request, res: Response) => {
     res.status(msg.includes('Database connection unavailable') ? 503 : 500).json({ error: msg });
   }
 });
+
+// Universal 1-Click Pipeline: Save -> Enrich Websites -> Draft Multi-Channel Pitches -> Create Follow-Up Tasks
+// Works for any industry/offer from either Discovery results or already-saved CRM Companies.
+protectedApi.post(
+  '/discovery/save-enrich-draft',
+  createRateLimitMiddleware(discoveryRateLimiter),
+  async (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, any>;
+    const searchId = typeof body.searchId === 'string' && body.searchId.trim() ? body.searchId.trim() : undefined;
+    const leadIds: string[] = Array.isArray(body.leadIds)
+      ? body.leadIds.map((id: unknown) => String(id || '').trim()).filter(Boolean)
+      : [];
+    const existingLeadIds: string[] = Array.isArray(body.existingLeadIds)
+      ? body.existingLeadIds.map((id: unknown) => String(id || '').trim()).filter(Boolean)
+      : [];
+    const inlineLeads: CanonicalLead[] = Array.isArray(body.leads) ? body.leads : [];
+    const duplicatePolicy = body.duplicatePolicy === 'skip' ? 'skip' : 'merge_preserve_crm';
+    const runWebsiteEnrichment = body.runWebsiteEnrichment !== false;
+    const createFollowUpTasks = body.createFollowUpTasks !== false;
+    const followUpDays = Math.min(30, Math.max(1, Number(body.followUpDays) || 3));
+
+    const defaultPreset = BUILTIN_PITCH_PRESETS[0];
+    const offerName =
+      typeof body.offerName === 'string' && body.offerName.trim()
+        ? body.offerName.trim().slice(0, 200)
+        : defaultPreset.offerName;
+    const valueProposition =
+      typeof body.valueProposition === 'string' && body.valueProposition.trim()
+        ? body.valueProposition.trim().slice(0, 500)
+        : defaultPreset.valueProposition;
+    const callToAction =
+      typeof body.callToAction === 'string' && body.callToAction.trim()
+        ? body.callToAction.trim().slice(0, 500)
+        : defaultPreset.callToAction;
+    const campaignName =
+      typeof body.campaignName === 'string' && body.campaignName.trim()
+        ? body.campaignName.trim().slice(0, 140)
+        : `${offerName} — ${new Date().toISOString().slice(0, 10)}`;
+    const emailSubjectTemplate =
+      typeof body.emailSubjectTemplate === 'string' && body.emailSubjectTemplate.trim()
+        ? body.emailSubjectTemplate.trim().slice(0, 300)
+        : defaultPreset.emailSubject;
+    const emailBodyTemplate =
+      typeof body.emailBodyTemplate === 'string' && body.emailBodyTemplate.trim()
+        ? body.emailBodyTemplate.trim().slice(0, 4000)
+        : defaultPreset.emailBody;
+    const whatsappTemplate =
+      typeof body.whatsappTemplate === 'string' && body.whatsappTemplate.trim()
+        ? body.whatsappTemplate.trim().slice(0, 2000)
+        : defaultPreset.whatsappBody;
+    const instagramDmTemplate =
+      typeof body.instagramDmTemplate === 'string' && body.instagramDmTemplate.trim()
+        ? body.instagramDmTemplate.trim().slice(0, 1200)
+        : defaultPreset.instagramDmBody;
+
+    try {
+      const { isPg } = checkStorageEngine();
+      const facade = createCrmStorageFacade(isPg ? postgresStorage : storage);
+      const settings = isPg ? await postgresStorage.getSettings() : storage.getSettings();
+      const senderName =
+        (typeof body.senderName === 'string' && body.senderName.trim()) ||
+        req.owner?.fullName ||
+        settings.ownerName ||
+        'Founder';
+
+      // 1. Resolve target leads (either from Companies CRM or Discovery session/inline)
+      let candidateLeads: CanonicalLead[] = [];
+      const fromExistingCrm = existingLeadIds.length > 0;
+
+      if (fromExistingCrm) {
+        const allCrmLeads = isPg ? await postgresStorage.getLeads() : storage.getLeads();
+        const idSet = new Set(existingLeadIds);
+        candidateLeads = allCrmLeads.filter((l) => idSet.has(l.id));
+      } else if (inlineLeads.length > 0) {
+        candidateLeads = inlineLeads;
+      } else if (searchId) {
+        const session = discoveryService.getSession(searchId);
+        if (session) {
+          if (leadIds.length > 0) {
+            const idSet = new Set(leadIds);
+            candidateLeads = session.leads.filter((l) => idSet.has(l.id));
+          } else {
+            candidateLeads = session.leads;
+          }
+        }
+      }
+
+      if (candidateLeads.length === 0) {
+        res.status(400).json({ error: 'Select at least one company to run Save, Enrich & Draft Pitch.' });
+        return;
+      }
+
+      const MAX_ONE_CLICK_BATCH = 30;
+      const truncatedCount = Math.max(0, candidateLeads.length - MAX_ONE_CLICK_BATCH);
+      const batchLeads = candidateLeads.slice(0, MAX_ONE_CLICK_BATCH);
+
+      // 2. Bounded-concurrency website enrichment (SSRF-safe real inspection; never fabricates data)
+      ensureConnectorsRegistered();
+      const configs = isPg ? await postgresStorage.getConnectorConfigs() : storage.getConnectorConfigs();
+      const enrichedLeads: CanonicalLead[] = new Array(batchLeads.length);
+      const enrichmentNotesByIndex: string[] = new Array(batchLeads.length).fill('');
+      const enrichedFlags: boolean[] = new Array(batchLeads.length).fill(false);
+
+      const CONCURRENCY = 4;
+      let cursor = 0;
+      const runWorker = async () => {
+        while (cursor < batchLeads.length) {
+          const idx = cursor++;
+          const lead = batchLeads[idx];
+          if (!runWebsiteEnrichment || !lead.website) {
+            enrichedLeads[idx] = lead;
+            enrichmentNotesByIndex[idx] = !lead.website
+              ? 'No website listed (skipped web inspection)'
+              : 'Website enrichment skipped by option';
+            continue;
+          }
+          try {
+            const result = await discoveryService.enrichCandidate(
+              {
+                searchId,
+                lead,
+                runWebInspector: true,
+                runAi: false,
+              },
+              {
+                configs,
+                onRecordRun: async (run) => {
+                  if (isPg) await postgresStorage.recordConnectorRun(run);
+                  else storage.recordConnectorRun(run);
+                },
+              }
+            );
+            enrichedLeads[idx] = result.lead || lead;
+            enrichedFlags[idx] = Boolean(result.lead);
+            enrichmentNotesByIndex[idx] = (result.notes || []).join(' · ') || 'Website inspected';
+          } catch (enrichErr: unknown) {
+            enrichedLeads[idx] = lead;
+            enrichmentNotesByIndex[idx] = sanitizeApiError(enrichErr, 'Website inspection timed out');
+          }
+        }
+      };
+
+      await Promise.all(
+        Array.from({ length: Math.min(CONCURRENCY, batchLeads.length) }, () => runWorker())
+      );
+
+      // 3. Save / Upsert enriched leads to CRM
+      let saveStats = { added: 0, updated: 0, skipped: 0, failed: 0 };
+      const persistedIdByIndex: string[] = new Array(enrichedLeads.length);
+
+      if (fromExistingCrm) {
+        for (let i = 0; i < enrichedLeads.length; i++) {
+          const l = enrichedLeads[i];
+          persistedIdByIndex[i] = l.id;
+          if (enrichedFlags[i]) {
+            try {
+              const mergedLead: CanonicalLead = {
+                ...batchLeads[i],
+                email: l.email || batchLeads[i].email,
+                phone: l.phone || batchLeads[i].phone,
+                socialLinks: {
+                  ...(batchLeads[i].socialLinks || {}),
+                  ...(l.socialLinks || {}),
+                },
+                website: l.website || batchLeads[i].website,
+                domain: l.domain || batchLeads[i].domain,
+                updatedAt: new Date().toISOString(),
+              };
+              const updated = isPg
+                ? await postgresStorage.upsertLead(mergedLead)
+                : storage.upsertLead(mergedLead);
+              if (updated) saveStats.updated++;
+            } catch {
+              // Non-fatal update error; lead still exists in CRM
+            }
+          } else {
+            saveStats.skipped++;
+          }
+        }
+      } else {
+        const upsertRes = isPg
+          ? await postgresStorage.batchUpsertLeads(enrichedLeads, {
+              skipDuplicates: duplicatePolicy === 'skip',
+            })
+          : storage.batchUpsertLeads(enrichedLeads, {
+              skipDuplicates: duplicatePolicy === 'skip',
+            });
+        saveStats = {
+          added: upsertRes.added,
+          updated: upsertRes.updated,
+          skipped: upsertRes.skipped,
+          failed: upsertRes.failed,
+        };
+
+        // Match each enriched lead to its canonical CRM ID after upsert
+        const crmLeadsAfter = isPg ? await postgresStorage.getLeads() : storage.getLeads();
+        const byId = new Map(crmLeadsAfter.map((l) => [l.id, l]));
+        const byDomain = new Map(
+          crmLeadsAfter
+            .filter((l) => l.domain)
+            .map((l) => [String(l.domain).toLowerCase(), l])
+        );
+        const byName = new Map(
+          crmLeadsAfter.map((l) => [`${l.companyName.toLowerCase()}::${(l.address?.countryCode || '').toUpperCase()}`, l])
+        );
+
+        for (let i = 0; i < enrichedLeads.length; i++) {
+          const l = enrichedLeads[i];
+          const matched =
+            byId.get(l.id) ||
+            (l.domain ? byDomain.get(l.domain.toLowerCase()) : undefined) ||
+            byName.get(`${l.companyName.toLowerCase()}::${(l.address?.countryCode || '').toUpperCase()}`) ||
+            (upsertRes.savedLeadIds[i] ? byId.get(upsertRes.savedLeadIds[i]) : undefined);
+          persistedIdByIndex[i] = matched?.id || l.id;
+        }
+      }
+
+      // 4. Create an Outreach Campaign & queue pending_approval multi-channel drafts (NEVER sends externally)
+      const actor = req.owner?.fullName || req.owner?.email || 'Owner';
+      let campaignId = '';
+      let outreachDraftsCreated = 0;
+      const outreachMsgIdByIndex: Array<string | undefined> = new Array(enrichedLeads.length).fill(undefined);
+
+      try {
+        const createdCampaign = await createOutreachCampaign(facade, {
+          name: campaignName,
+          objective: `${offerName}: ${valueProposition}`.slice(0, 240),
+          description: `Auto-created via 1-click Save, Enrich & Draft Pitch for ${enrichedLeads.length} company lead(s). Drafts require manual owner review and sending.`,
+          mode: 'controlled_batch',
+          channel: 'email',
+          defaultTone: 'warm_professional',
+          maxFollowUps: 2,
+          createdBy: actor,
+          createDefaultSequence: true,
+        });
+        campaignId = createdCampaign.campaign.id;
+
+        const enrollTargets = enrichedLeads.map((l, idx) => ({
+          leadId: persistedIdByIndex[idx],
+          recipientEmail: l.email,
+        }));
+        const enrolled = await enrollRecipientsInCampaign(facade, {
+          campaignId,
+          recipients: enrollTargets,
+          enrolledBy: actor,
+        });
+        const enrollmentByLeadId = new Map(enrolled.enrolled.map((e) => [e.leadId, e]));
+
+        const ws = await getOutreachWorkspaceState(facade);
+        const nowIso = new Date().toISOString();
+
+        for (let i = 0; i < enrichedLeads.length; i++) {
+          const lead = enrichedLeads[i];
+          const crmLeadId = persistedIdByIndex[i];
+          const pitch = generateMultiChannelPitch(lead, {
+            offerName,
+            valueProposition,
+            callToAction,
+            senderName,
+            emailSubjectTemplate,
+            emailBodyTemplate,
+            whatsappTemplate,
+            instagramDmTemplate,
+          });
+
+          const msgId = `outmsg-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`;
+          const enrollment = enrollmentByLeadId.get(crmLeadId);
+          const warnings: string[] = [];
+          if (!lead.email) {
+            warnings.push('No public email verified on website — use WhatsApp, Instagram DM, or add email before sending.');
+          }
+          const combinedBody = `${pitch.emailBody}\n\n---\n[WhatsApp Draft]\n${pitch.whatsappBody}\n\n---\n[Instagram DM Draft]\n${pitch.instagramDmBody}`;
+
+          ws.messages.unshift({
+            id: msgId,
+            campaignId,
+            campaignName: createdCampaign.campaign.name,
+            sequenceId: createdCampaign.sequence?.id,
+            enrollmentId: enrollment?.id,
+            stepNumber: 1,
+            leadId: crmLeadId,
+            companyName: lead.companyName,
+            recipientEmail: lead.email,
+            channel: 'email',
+            tone: 'warm_professional',
+            subject: pitch.emailSubject,
+            body: combinedBody,
+            status: 'pending_approval',
+            idempotencyKey: `quicklaunch-${campaignId}-${crmLeadId}-step1`,
+            personalizationEvidence: [
+              {
+                statement: `Company discovered & saved: ${lead.companyName}`,
+                classification: 'verified_fact',
+                evidenceRefIds: [],
+              },
+            ],
+            unknownsAndCaveats: warnings,
+            evidenceSources: [],
+            complianceCheck: {
+              passed: Boolean(lead.email),
+              warnings,
+              blockedReasons: lead.email ? [] : ['No recipient email address on file (manual channel ready).'],
+              checkedAt: nowIso,
+            },
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            deliveryStatus: 'not_sent',
+            attemptCount: 0,
+          });
+
+          outreachMsgIdByIndex[i] = msgId;
+          outreachDraftsCreated++;
+        }
+
+        appendOutreachAudit(ws, {
+          actor,
+          action: 'quick_launch_drafts_created',
+          entityType: 'campaign',
+          entityId: campaignId,
+          summary: `Queued ${outreachDraftsCreated} multi-channel pitch draft(s) for owner approval.`,
+        });
+        await saveOutreachWorkspaceState(facade, ws);
+      } catch (outreachErr) {
+        console.warn('[QuickLaunch] Outreach campaign/draft persistence warning:', outreachErr);
+      }
+
+      // 5. Schedule follow-up tasks in CRM Tasks
+      const dueDateObj = new Date(Date.now() + followUpDays * 24 * 60 * 60 * 1000);
+      const dueDateIso = dueDateObj.toISOString().slice(0, 10);
+      let tasksCreated = 0;
+      const taskIdByIndex: Array<string | undefined> = new Array(enrichedLeads.length).fill(undefined);
+
+      if (createFollowUpTasks) {
+        for (let i = 0; i < enrichedLeads.length; i++) {
+          const lead = enrichedLeads[i];
+          const crmLeadId = persistedIdByIndex[i];
+          const channelsAvailable = [
+            lead.email ? `Email (${lead.email})` : null,
+            lead.phone ? `Phone/WhatsApp (${lead.phone})` : null,
+            lead.socialLinks?.instagram ? `Instagram (${lead.socialLinks.instagram})` : null,
+            lead.website ? `Website (${lead.website})` : null,
+          ].filter(Boolean);
+
+          try {
+            const task = await createExtendedTask(facade, {
+              leadId: crmLeadId,
+              title: `Follow up with ${lead.companyName} — ${offerName}`.slice(0, 160),
+              dueDate: dueDateIso,
+              priority: 'medium',
+              completed: false,
+              assignedTo: actor,
+              category: 'follow_up',
+              status: 'pending',
+              description:
+                channelsAvailable.length > 0
+                  ? `Channels found: ${channelsAvailable.join(' · ')}. Campaign: ${campaignName}`
+                  : `Check website or local listing and send pitch for ${offerName}. Campaign: ${campaignName}`,
+              notes: `Created automatically via 1-click Save, Enrich & Draft Pitch (${followUpDays}-day follow-up).`,
+            });
+            taskIdByIndex[i] = task.id;
+            tasksCreated++;
+          } catch {
+            // Non-blocking per-lead task creation
+          }
+        }
+      }
+
+      // 6. Build per-lead response payload with ready-to-copy multi-channel drafts
+      const items = enrichedLeads.map((lead, i) => {
+        const pitches = generateMultiChannelPitch(lead, {
+          offerName,
+          valueProposition,
+          callToAction,
+          senderName,
+          emailSubjectTemplate,
+          emailBodyTemplate,
+          whatsappTemplate,
+          instagramDmTemplate,
+        });
+        return {
+          leadId: persistedIdByIndex[i],
+          sourceLeadId: batchLeads[i].id,
+          companyName: lead.companyName,
+          city: lead.address?.city || '',
+          country: lead.address?.country || lead.address?.countryCode || '',
+          industry: lead.industry || '',
+          website: lead.website || '',
+          email: lead.email || '',
+          phone: lead.phone || '',
+          instagramUrl: lead.socialLinks?.instagram || '',
+          linkedinUrl: lead.socialLinks?.linkedin || '',
+          facebookUrl: lead.socialLinks?.facebook || '',
+          enriched: enrichedFlags[i],
+          enrichmentNote: enrichmentNotesByIndex[i],
+          taskId: taskIdByIndex[i],
+          taskDueDate: createFollowUpTasks ? dueDateIso : undefined,
+          outreachMessageId: outreachMsgIdByIndex[i],
+          pitches,
+        };
+      });
+
+      if (isPg && req.owner) {
+        await postgresStorage
+          .recordAuditEvent(
+            'DISCOVERY_QUICK_LAUNCH_COMPLETED',
+            req.owner.email,
+            'campaign',
+            campaignId || 'quick-launch',
+            {
+              processedCount: items.length,
+              enrichedCount: enrichedFlags.filter(Boolean).length,
+              saveStats,
+              outreachDraftsCreated,
+              tasksCreated,
+            },
+            normalizeClientIp(req)
+          )
+          .catch(() => {});
+      }
+
+      res.json({
+        success: true,
+        campaignId,
+        campaignName,
+        truncatedCount,
+        summary: {
+          processed: items.length,
+          enriched: enrichedFlags.filter(Boolean).length,
+          savedAdded: saveStats.added,
+          savedUpdated: saveStats.updated,
+          savedSkipped: saveStats.skipped,
+          emailsFound: items.filter((it) => Boolean(it.email)).length,
+          phonesFound: items.filter((it) => Boolean(it.phone)).length,
+          instagramsFound: items.filter((it) => Boolean(it.instagramUrl)).length,
+          outreachDraftsCreated,
+          tasksCreated,
+          followUpDueDate: createFollowUpTasks ? dueDateIso : undefined,
+        },
+        items,
+      });
+    } catch (err: unknown) {
+      const msg = sanitizeApiError(err, 'Failed to run Save, Enrich & Draft Pitch workflow.');
+      res.status(msg.includes('Database connection unavailable') ? 503 : 500).json({ error: msg });
+    }
+  }
+);
 
 // Phase 10: Search Engine & Public Business Directory Provider Matrix (with live credential & availability state)
 protectedApi.get('/discovery/providers', async (_req: Request, res: Response) => {

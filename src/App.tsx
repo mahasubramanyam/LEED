@@ -435,16 +435,14 @@ export default function App() {
   };
 
   const handleDeleteLead = async (leadId: string) => {
-    try {
-      const res = await apiFetch(`/api/leads/${leadId}`, { method: 'DELETE' });
-      if (res.ok) {
-        setLeads((prev) => prev.filter((l) => l.id !== leadId));
-        if (selectedLeadForDetail?.id === leadId) {
-          setSelectedLeadForDetail(null);
-        }
-      }
-    } catch (err) {
-      console.error(err);
+    const res = await apiFetch(`/api/leads/${encodeURIComponent(leadId)}`, { method: 'DELETE' });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.error || 'Failed to delete lead.');
+    }
+    setLeads((prev) => prev.filter((l) => l.id !== leadId));
+    if (selectedLeadForDetail?.id === leadId) {
+      setSelectedLeadForDetail(null);
     }
   };
 
@@ -460,8 +458,20 @@ export default function App() {
   };
 
   const handleBatchDelete = async (leadIds: string[]) => {
-    for (const id of leadIds) {
-      await apiFetch(`/api/leads/${id}`, { method: 'DELETE' });
+    if (!leadIds.length) return;
+    const res = await apiFetch('/api/leads/batch-delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ leadIds }),
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.error || 'Failed to delete selected leads.');
+    }
+    const deletedSet = new Set(leadIds);
+    setLeads((prev) => prev.filter((l) => !deletedSet.has(l.id)));
+    if (selectedLeadForDetail && deletedSet.has(selectedLeadForDetail.id)) {
+      setSelectedLeadForDetail(null);
     }
     fetchAllData();
   };

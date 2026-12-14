@@ -21,6 +21,7 @@ import { PostgresStorage } from './db/storagePg.js';
 import { migrator } from './db/migrator.js';
 import { jsonMigrator, MigrationSummary } from './db/migrateJsonToSql.js';
 import { canonicalizeIdentifierType } from '../shared/identifierRegistry.js';
+import { isSharedPlatformDomain } from '../shared/domainUtils.js';
 import { DEFAULT_PIPELINE_STAGES } from '../shared/defaultStages.js';
 import { normalizeIdentifierValue, normalizeUkCrn, normalizeUsCik } from './identifiers/identifierEngine.js';
 import { mergeLeadWithTrustHierarchy } from './connectors/core/normalizer.js';
@@ -664,7 +665,9 @@ export class StorageManager implements ImportStorageAdapter {
 
     const indexLeadAt = (l: CanonicalLead, arrayIdx: number) => {
       byId.set(l.id, arrayIdx);
-      if (l.domain) byDomain.set(l.domain.toLowerCase().trim(), arrayIdx);
+      if (l.domain && !isSharedPlatformDomain(l.domain)) {
+        byDomain.set(l.domain.toLowerCase().trim(), arrayIdx);
+      }
       if (l.registrationNumber) {
         const cleanReg = normByType(l.registrationNumber, l.registrationType, l.address?.countryCode);
         if (cleanReg.length >= 4) byReg.set(cleanReg, arrayIdx);
@@ -691,7 +694,7 @@ export class StorageManager implements ImportStorageAdapter {
     const resolveMatchIndex = (lead: CanonicalLead): number | undefined => {
       let matchIdx = byId.get(lead.id);
       if (matchIdx !== undefined) return matchIdx;
-      if (lead.domain) {
+      if (lead.domain && !isSharedPlatformDomain(lead.domain)) {
         matchIdx = byDomain.get(lead.domain.toLowerCase().trim());
         if (matchIdx !== undefined) return matchIdx;
       }
@@ -795,6 +798,23 @@ export class StorageManager implements ImportStorageAdapter {
       return true;
     }
     return false;
+  }
+
+  public deleteLeads(ids: string[]): string[] {
+    const idSet = new Set(ids.map((id) => String(id || '').trim()).filter(Boolean));
+    if (idSet.size === 0) return [];
+    const deletedIds: string[] = [];
+    this.db.leads = this.db.leads.filter((l) => {
+      if (idSet.has(l.id)) {
+        deletedIds.push(l.id);
+        return false;
+      }
+      return true;
+    });
+    if (deletedIds.length > 0) {
+      this.saveDatabase(this.db);
+    }
+    return deletedIds;
   }
 
   public getStages(): PipelineStage[] {

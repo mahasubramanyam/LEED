@@ -1,5 +1,6 @@
 import { CanonicalLead, DiscoveryDuplicateInfo, MergeHistoryRecord } from '../types.js';
 import { canonicalizeIdentifierType } from '../../shared/identifierRegistry.js';
+import { isSharedPlatformDomain } from '../../shared/domainUtils.js';
 import { normalizeIdentifierValue, normalizeUkCrn, normalizeUsCik } from '../identifiers/identifierEngine.js';
 
 function normalizeRegKey(value?: string, regType?: string, countryCode?: string): string {
@@ -104,7 +105,12 @@ export function detectDuplicates(leads: CanonicalLead[]): DuplicateMatch[] {
       checkedPairs.add(pairKey);
 
       // 1. Exact Domain Match
-      if (a.domain && b.domain && a.domain.toLowerCase() === b.domain.toLowerCase()) {
+      if (
+        a.domain &&
+        b.domain &&
+        a.domain.toLowerCase() === b.domain.toLowerCase() &&
+        !isSharedPlatformDomain(a.domain)
+      ) {
         matches.push({
           leadA: a,
           leadB: b,
@@ -285,7 +291,12 @@ function compareLeadPair(candidate: CanonicalLead, target: CanonicalLead): PairC
   }
 
   // 3. Domain match (preserve subsidiaries/branches with distinct reg numbers or distinct city+street addresses as ambiguous review)
-  if (candidate.domain && target.domain && candidate.domain.toLowerCase() === target.domain.toLowerCase()) {
+  if (
+    candidate.domain &&
+    target.domain &&
+    candidate.domain.toLowerCase() === target.domain.toLowerCase() &&
+    !isSharedPlatformDomain(candidate.domain)
+  ) {
     if (hasConflictingRegNumbers) {
       return {
         classification: 'ambiguous',

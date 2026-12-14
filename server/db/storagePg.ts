@@ -2,6 +2,7 @@ import pg from 'pg';
 import { dbManager } from './pool.js';
 import { observabilityService } from '../perf/observabilityService.js';
 import { canonicalizeIdentifierType, getIdentifierAliases } from '../../shared/identifierRegistry.js';
+import { isSharedPlatformDomain } from '../../shared/domainUtils.js';
 import { DEFAULT_PIPELINE_STAGES } from '../../shared/defaultStages.js';
 import { normalizeIdentifierValue, normalizeUkCrn, normalizeUsCik } from '../identifiers/identifierEngine.js';
 import { mergeLeadWithTrustHierarchy } from '../connectors/core/normalizer.js';
@@ -750,7 +751,9 @@ export class PostgresStorage {
 
     const indexLead = (l: CanonicalLead) => {
       byId.set(l.id, l);
-      if (l.domain) byDomain.set(l.domain.toLowerCase().trim(), l);
+      if (l.domain && !isSharedPlatformDomain(l.domain)) {
+        byDomain.set(l.domain.toLowerCase().trim(), l);
+      }
       if (l.registrationNumber) {
         const cleanReg = normByType(l.registrationNumber, l.registrationType, l.address?.countryCode);
         if (cleanReg.length >= 4) byReg.set(cleanReg, l);
@@ -791,7 +794,9 @@ export class PostgresStorage {
         };
 
         let match: CanonicalLead | undefined = byId.get(lead.id);
-        if (!match && lead.domain) match = byDomain.get(lead.domain.toLowerCase().trim());
+        if (!match && lead.domain && !isSharedPlatformDomain(lead.domain)) {
+          match = byDomain.get(lead.domain.toLowerCase().trim());
+        }
         if (!match && lead.registrationNumber) {
           const cleanReg = normByType(lead.registrationNumber, lead.registrationType, lead.address?.countryCode);
           if (cleanReg.length >= 4) match = byReg.get(cleanReg);
@@ -849,6 +854,23 @@ export class PostgresStorage {
       client = await pool.connect();
       const { rowCount } = await client.query('DELETE FROM leads WHERE id = $1', [id]);
       return (rowCount ?? 0) > 0;
+    } finally {
+      if (client) client.release();
+    }
+  }
+
+  public async deleteLeads(ids: string[]): Promise<string[]> {
+    const cleanIds = Array.from(new Set(ids.map((id) => String(id || '').trim()).filter(Boolean)));
+    if (cleanIds.length === 0) return [];
+    const pool = this.getClient();
+    let client: pg.PoolClient | null = null;
+    try {
+      client = await pool.connect();
+      const { rows } = await client.query<{ id: string }>(
+        'DELETE FROM leads WHERE id = ANY($1::text[]) RETURNING id',
+        [cleanIds]
+      );
+      return rows.map((r) => r.id);
     } finally {
       if (client) client.release();
     }

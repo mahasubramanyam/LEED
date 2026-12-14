@@ -32,6 +32,10 @@ import { inspectWebsite, WebInspectionResult } from '../connectors/webInspector.
 import { analyzeLeadWithAi, extractBusinessIntelFromWebEvidence } from '../gemini.js';
 import { buildCsvDocument } from '../../shared/csvUtils.js';
 import { canonicalizeIdentifierType } from '../../shared/identifierRegistry.js';
+import {
+  isSharedPlatformDomain,
+  matchesRequestedGeoFilter,
+} from '../../shared/domainUtils.js';
 
 export interface DiscoveryExecutionDeps {
   registry?: ConnectorRegistry;
@@ -661,17 +665,6 @@ export class DiscoveryService {
 
       // Merge exact cross-source duplicates (exact ID, exact official registry/LEI ID, exact corporate domain,
       // or exact normalized company name + country + city) while preserving ambiguous matches separately for review.
-      const GENERIC_DOMAINS = new Set([
-        'facebook.com',
-        'linkedin.com',
-        'instagram.com',
-        'twitter.com',
-        'x.com',
-        'youtube.com',
-        'wikipedia.org',
-        'wikidata.org',
-        'github.com',
-      ]);
       const trustRank = (lead: CanonicalLead): number => {
         const ver = lead.customFields?.lastVerificationStatus || '';
         if (ver === 'officially_verified') return 4;
@@ -698,12 +691,12 @@ export class DiscoveryService {
         }
         for (const ident of lead.identifiers || []) {
           const val = (ident.normalizedValue || ident.value || '').replace(/[^a-z0-9]/gi, '').toUpperCase();
-          if (val.length >= 6 && ident.type !== 'OSM_ID' && ident.type !== 'WIKIDATA_QID') {
+          if (val.length >= 6 && ident.type !== 'OSM_ID' && ident.type !== 'WIKIDATA_QID' && ident.type !== 'DOMAIN') {
             keys.push(`ident:${ident.type}:${val}`);
           }
         }
         const dom = (lead.domain || '').toLowerCase().replace(/^www\./, '').trim();
-        if (dom && dom.includes('.') && !GENERIC_DOMAINS.has(dom)) {
+        if (dom && dom.includes('.') && !isSharedPlatformDomain(dom)) {
           keys.push(`dom:${cc || 'ANY'}:${dom}`);
         }
         const normName = normalizeExactNameKey(lead.legalName || lead.companyName || '');
@@ -857,6 +850,24 @@ export class DiscoveryService {
           (b.sources?.length || 1) - (a.sources?.length || 1) ||
           (b.confidenceScore || 0) - (a.confidenceScore || 0)
       );
+
+      // Strict geographic city/region post-filter: prevents country-wide registries (GLEIF/Wikidata)
+      // or soft-biased map results (e.g. Tiruppur or Hyderabad) from leaking into city-targeted searches.
+      const requestedCity = req.city?.trim() || '';
+      const requestedRegion = req.region?.trim() || '';
+      if (requestedCity || requestedRegion) {
+        const beforeGeoCount = leads.length;
+        leads = leads.filter((l) =>
+          matchesRequestedGeoFilter(l.address, requestedCity || undefined, requestedRegion || undefined)
+        );
+        const filteredOut = beforeGeoCount - leads.length;
+        if (filteredOut > 0) {
+          const scopeLabel = [requestedCity, requestedRegion].filter(Boolean).join(', ');
+          notes.push(
+            `Excluded ${filteredOut} out-of-area result(s) outside ${scopeLabel}.`
+          );
+        }
+      }
 
       if (req.verificationFilter && req.verificationFilter !== 'all') {
         leads = leads.filter((l) => {
