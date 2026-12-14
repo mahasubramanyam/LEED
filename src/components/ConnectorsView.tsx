@@ -40,62 +40,96 @@ interface ConnectorsViewProps {
   onOpenMatrix?: () => void;
 }
 
-function formatHealthLabel(state?: ConnectorHealthState): {
+function formatHealthLabel(
+  state?: ConnectorHealthState,
+  displayStatus?: ConnectorStatus['displayStatus']
+): {
   label: string;
   badgeClass: string;
 } {
+  if (displayStatus) {
+    switch (displayStatus) {
+      case 'LIVE':
+        return {
+          label: 'LIVE',
+          badgeClass:
+            'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800',
+        };
+      case 'AVAILABLE':
+        return {
+          label: 'AVAILABLE',
+          badgeClass:
+            'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/60 dark:text-blue-300 dark:border-blue-800',
+        };
+      case 'AUTHENTICATION REQUIRED':
+        return {
+          label: 'AUTHENTICATION REQUIRED',
+          badgeClass:
+            'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800',
+        };
+      case 'OFFLINE REFERENCE ONLY':
+        return {
+          label: 'OFFLINE REFERENCE ONLY',
+          badgeClass:
+            'bg-slate-100 text-slate-700 border-slate-300 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700',
+        };
+      case 'RESTRICTED':
+        return {
+          label: 'RESTRICTED',
+          badgeClass:
+            'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800',
+        };
+      case 'ERROR':
+        return {
+          label: 'ERROR',
+          badgeClass:
+            'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800',
+        };
+      case 'DISABLED':
+        return {
+          label: 'DISABLED',
+          badgeClass:
+            'bg-slate-100 text-slate-500 border-slate-200 dark:bg-slate-800/80 dark:text-slate-400 dark:border-slate-700',
+        };
+    }
+  }
   switch (state) {
     case 'operational':
       return {
-        label: 'Operational',
+        label: 'LIVE',
         badgeClass:
           'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800',
       };
     case 'not_tested':
       return {
-        label: 'Not Tested',
+        label: 'AVAILABLE',
         badgeClass:
-          'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700',
+          'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/60 dark:text-blue-300 dark:border-blue-800',
       };
     case 'authentication_required':
       return {
-        label: 'Auth Required',
+        label: 'AUTHENTICATION REQUIRED',
         badgeClass:
           'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800',
       };
     case 'configuration_required':
-      return {
-        label: 'Config Required',
-        badgeClass:
-          'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800',
-      };
     case 'rate_limited':
-      return {
-        label: 'Rate Limited',
-        badgeClass:
-          'bg-orange-50 text-orange-700 border-orange-200 dark:bg-orange-950/50 dark:text-orange-300 dark:border-orange-800',
-      };
     case 'temporarily_unavailable':
-      return {
-        label: 'Unavailable',
-        badgeClass:
-          'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800',
-      };
     case 'degraded':
       return {
-        label: 'Degraded',
+        label: 'ERROR',
         badgeClass:
           'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800',
       };
     case 'disabled':
       return {
-        label: 'Disabled',
+        label: 'DISABLED',
         badgeClass:
           'bg-slate-100 text-slate-500 border-slate-200 dark:bg-slate-800/80 dark:text-slate-400 dark:border-slate-700',
       };
     default:
       return {
-        label: 'Registered',
+        label: 'AVAILABLE',
         badgeClass:
           'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700',
       };
@@ -592,15 +626,15 @@ export const ConnectorsView: React.FC<ConnectorsViewProps> = ({
               onChange={(e) => setHealthFilter(e.target.value)}
               className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white"
             >
-              <option value="ALL">All Health States</option>
-              <option value="operational">Operational</option>
-              <option value="not_tested">Not Tested</option>
-              <option value="authentication_required">Authentication Required</option>
-              <option value="configuration_required">Configuration Required</option>
-              <option value="rate_limited">Rate Limited</option>
-              <option value="temporarily_unavailable">Temporarily Unavailable</option>
-              <option value="degraded">Degraded</option>
-              <option value="disabled">Disabled</option>
+              <option value="ALL">All Connector States</option>
+              <option value="operational">LIVE (Verified)</option>
+              <option value="not_tested">AVAILABLE (Awaiting Live Test)</option>
+              <option value="authentication_required">AUTHENTICATION REQUIRED</option>
+              <option value="configuration_required">ERROR — Config Required</option>
+              <option value="rate_limited">ERROR — Rate Limited</option>
+              <option value="temporarily_unavailable">ERROR — Temporarily Unavailable</option>
+              <option value="degraded">ERROR — Degraded</option>
+              <option value="disabled">DISABLED</option>
             </select>
 
             <button
@@ -619,7 +653,7 @@ export const ConnectorsView: React.FC<ConnectorsViewProps> = ({
           {/* Connector Cards */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             {filteredConnectors.map((c) => {
-              const healthBadge = formatHealthLabel(c.healthState);
+              const healthBadge = formatHealthLabel(c.healthState, c.displayStatus);
               const accessBadge = formatAccessMode(c.accessMode, c.authType);
               const isEnabled = c.config?.enabled ?? c.healthState !== 'disabled';
               const acceptsCredentials =

@@ -448,6 +448,20 @@ export function normalizeConnectorResult(result: StandardizedConnectorResult): {
       lastConnectorId: result.providerId,
       lastVerificationStatus: result.verificationStatus,
       lastAccessMode: result.accessMode,
+      ...(typeof result.providerMetadata?.websitePresence === 'string'
+        ? { websitePresence: result.providerMetadata.websitePresence }
+        : website || domain
+        ? { websitePresence: 'has_website' }
+        : {}),
+      ...(typeof result.providerMetadata?.googleMapsUri === 'string'
+        ? { googleMapsUri: result.providerMetadata.googleMapsUri }
+        : {}),
+      ...(typeof result.providerMetadata?.rating === 'number'
+        ? { googleRating: String(result.providerMetadata.rating) }
+        : {}),
+      ...(typeof result.providerMetadata?.userRatingCount === 'number'
+        ? { googleReviewCount: String(result.providerMetadata.userRatingCount) }
+        : {}),
       ...(typeof result.providerMetadata?.rawRegistryStatus === 'string'
         ? { rawRegistryStatus: result.providerMetadata.rawRegistryStatus }
         : typeof result.providerMetadata?.uenStatusLabel === 'string'
@@ -487,6 +501,7 @@ function buildDeterministicLeadId(providerId: string, externalSourceId: string):
   if (providerId === 'conn-opencorporates') return `oc-${cleanExt}`;
   if (providerId === 'conn-brave-search') return `brave-${cleanExt}`;
   if (providerId === 'conn-google-cse') return `gcse-${cleanExt}`;
+  if (providerId === 'conn-google-places') return `gplace-${cleanExt}`;
   if (providerId === 'conn-osm') {
     const osmNumeric = cleanExt.replace(/^osm-(?:node|way|relation)-/, '');
     return `osm-${osmNumeric}`;

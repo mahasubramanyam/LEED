@@ -101,19 +101,20 @@ export const DiscoveryEngine: React.FC<DiscoveryEngineProps> = ({
   const [multiCountries, setMultiCountries] = useState<string[]>(['NO', 'GB']);
   const [divisions, setDivisions] = useState<AdministrativeDivision[]>([]);
   const [selectedDivision, setSelectedDivision] = useState('');
-  const [city, setCity] = useState(initialCountry && initialCountry !== 'NO' ? '' : 'Trondheim');
+  const [city, setCity] = useState('');
   const [postalCode, setPostalCode] = useState('');
   const [citySuggestions, setCitySuggestions] = useState<CityReference[]>([]);
 
-  const [query, setQuery] = useState('Semiconductor');
-  const [bulkQueriesText, setBulkQueriesText] = useState('Semiconductor\nEnergy\nMarine Robotics');
+  const [query, setQuery] = useState('Software');
+  const [bulkQueriesText, setBulkQueriesText] = useState('Software\nEnergy\nMarine Robotics');
   const [industry, setIndustry] = useState('');
   const [productsServices, setProductsServices] = useState('');
   const [businessType, setBusinessType] = useState('');
   const [companySize, setCompanySize] = useState('');
   const [languageFilter, setLanguageFilter] = useState('');
-  const [resultLimit, setResultLimit] = useState<number>(50);
+  const [resultLimit, setResultLimit] = useState<number>(200);
   const [verificationFilter, setVerificationFilter] = useState<'all' | 'officially_verified' | 'official_website' | 'directory_listed' | 'search_engine'>('all');
+  const [websiteFilter, setWebsiteFilter] = useState<'all' | 'without_website' | 'with_website'>('all');
   const [selectedSourceCategories, setSelectedSourceCategories] = useState<SourceCategory[]>([]);
   const [websiteDomain, setWebsiteDomain] = useState('');
   const [radiusKm, setRadiusKm] = useState('');
@@ -187,6 +188,7 @@ export const DiscoveryEngine: React.FC<DiscoveryEngineProps> = ({
 
   const [viewMode, setViewMode] = useState<'cards' | 'table'>('cards');
   const [duplicateFilter, setDuplicateFilter] = useState<'all' | 'unique' | 'existing_crm' | 'ambiguous'>('all');
+  const [resultsWebsiteFilter, setResultsWebsiteFilter] = useState<'all' | 'without_website' | 'with_website'>('all');
   const [sortBy, setSortBy] = useState<'confidence_desc' | 'name_asc'>('confidence_desc');
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -360,24 +362,15 @@ export const DiscoveryEngine: React.FC<DiscoveryEngineProps> = ({
 
   const handleCountryChange = (code: string) => {
     setSelectedCountry(code);
-    if (code === 'NO') {
-      setQuery('Semiconductor');
-      setCity('Trondheim');
-    } else if (code === 'GB') {
-      setQuery('Artificial Intelligence');
-      setCity('London');
-    } else if (code === 'AU') {
-      setQuery('Technology');
-      setCity('Sydney');
-    } else if (code === 'US') {
-      setQuery('Biotech');
-      setCity('Boston');
-    } else if (code === 'DE') {
-      setQuery('Engineering');
-      setCity('Munich');
-    } else {
-      setQuery('Commercial');
-      setCity('');
+    setCity('');
+    if (!query.trim()) {
+      if (code === 'NO') setQuery('Software');
+      else if (code === 'GB') setQuery('Technology');
+      else if (code === 'AU') setQuery('Technology');
+      else if (code === 'US') setQuery('Solar');
+      else if (code === 'DE') setQuery('Engineering');
+      else if (code === 'FR') setQuery('Software');
+      else setQuery('Technology');
     }
   };
 
@@ -550,6 +543,7 @@ export const DiscoveryEngine: React.FC<DiscoveryEngineProps> = ({
     setSummaryStats(null);
     setPagination(null);
     setDuplicateFilter('all');
+    setResultsWebsiteFilter(websiteFilter);
 
     const selectedDivisionObj = divisions.find((d) => d.code === selectedDivision);
     const regionValue =
@@ -592,9 +586,10 @@ export const DiscoveryEngine: React.FC<DiscoveryEngineProps> = ({
         sourceCategories:
           selectedSourceCategories.length > 0 ? selectedSourceCategories : undefined,
         verificationFilter: verificationFilter !== 'all' ? verificationFilter : undefined,
+        websiteFilter: websiteFilter !== 'all' ? websiteFilter : undefined,
         limit: resultLimit > 0 ? resultLimit : undefined,
         page: 1,
-        pageSize: 25,
+        pageSize: 50,
         fetchAllPages,
         requestId: reqId,
       };
@@ -632,6 +627,12 @@ export const DiscoveryEngine: React.FC<DiscoveryEngineProps> = ({
         crossSourceCorroborations: data.crossSourceCorroborations,
         durationMs: data.durationMs,
       });
+      if (
+        data.gmpQuotaExceeded ||
+        data.errorDetails?.some((ed) => ed.connectorId === 'conn-google-places' && ed.category === 'rate_limited')
+      ) {
+        window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+      }
       if (data.errors && data.errors.length > 0) {
         setErrors(data.errors);
       }
@@ -690,15 +691,17 @@ export const DiscoveryEngine: React.FC<DiscoveryEngineProps> = ({
   const fetchServerPage = async (
     targetPage: number,
     nextDupFilter = duplicateFilter,
-    nextSort = sortBy
+    nextSort = sortBy,
+    nextWebsiteFilter = resultsWebsiteFilter
   ) => {
     if (!searchId) return;
     setIsLoading(true);
     try {
       const params = new URLSearchParams({
         page: String(Math.max(1, targetPage)),
-        pageSize: String(pagination?.pageSize || 25),
+        pageSize: String(pagination?.pageSize || 50),
         duplicateFilter: nextDupFilter,
+        websiteFilter: nextWebsiteFilter,
         sortBy: nextSort,
       });
       const res = await apiFetch(`/api/discovery/results/${encodeURIComponent(searchId)}?${params.toString()}`);
@@ -960,8 +963,8 @@ export const DiscoveryEngine: React.FC<DiscoveryEngineProps> = ({
       <FeatureBanner
         tone="blood"
         eyebrow="Global Business Discovery"
-        title="Registry & Directory Lead Discovery"
-        description="Search official government business registries, public directories, and verified websites across 195 jurisdictions with full field-level provenance."
+        title="Registry, Google Maps & Directory Discovery"
+        description="Search Google Maps Places, official government registries, and street-level directories across 195 jurisdictions — including one-click filtering for real local businesses without a website."
         highlights={[
           { label: 'Jurisdictions', value: countries.length || 195 },
           { label: 'Active Scope', value: currentCountryObj?.code || selectedCountry },
@@ -1356,10 +1359,10 @@ export const DiscoveryEngine: React.FC<DiscoveryEngineProps> = ({
                   onChange={(e) => setResultLimit(Number(e.target.value))}
                   className="w-full bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white text-xs rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-blue-500 tabular-nums"
                 >
-                  <option value={25}>25 results</option>
                   <option value={50}>50 results</option>
                   <option value={100}>100 results</option>
-                  <option value={250}>250 results</option>
+                  <option value={200}>200 results</option>
+                  <option value={500}>500 results</option>
                 </select>
               </div>
 
@@ -1494,6 +1497,33 @@ export const DiscoveryEngine: React.FC<DiscoveryEngineProps> = ({
               </div>
             </div>
           )}
+
+          {/* Website Presence Quick Filter & Industry Presets */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">Website Filter:</span>
+              {([
+                { id: 'all', label: 'All Businesses' },
+                { id: 'without_website', label: 'No Website Only (Website-less)' },
+                { id: 'with_website', label: 'Has Website Only' },
+              ] as const).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setWebsiteFilter(opt.id)}
+                  className={`px-2.5 py-1 text-[11px] font-semibold rounded-md border transition ${
+                    websiteFilter === opt.id
+                      ? opt.id === 'without_website'
+                        ? 'bg-emerald-700 border-emerald-700 text-white'
+                        : 'bg-[#910303] border-[#910303] text-white'
+                      : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-[#910303]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
 
           {/* Presets & Action Row */}
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pt-2">
@@ -1949,13 +1979,28 @@ export const DiscoveryEngine: React.FC<DiscoveryEngineProps> = ({
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
+            {/* Website Presence Filter */}
+            <select
+              value={resultsWebsiteFilter}
+              onChange={(e) => {
+                const next = e.target.value as 'all' | 'without_website' | 'with_website';
+                setResultsWebsiteFilter(next);
+                fetchServerPage(1, duplicateFilter, sortBy, next);
+              }}
+              className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs rounded-md px-2 py-1"
+            >
+              <option value="all">Websites: All</option>
+              <option value="without_website">No Website Only</option>
+              <option value="with_website">Has Website Only</option>
+            </select>
+
             {/* Duplicate Filter */}
             <select
               value={duplicateFilter}
               onChange={(e) => {
                 const next = e.target.value as any;
                 setDuplicateFilter(next);
-                fetchServerPage(1, next, sortBy);
+                fetchServerPage(1, next, sortBy, resultsWebsiteFilter);
               }}
               className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs rounded-md px-2 py-1"
             >
@@ -1970,7 +2015,7 @@ export const DiscoveryEngine: React.FC<DiscoveryEngineProps> = ({
               onChange={(e) => {
                 const next = e.target.value as any;
                 setSortBy(next);
-                fetchServerPage(1, duplicateFilter, next);
+                fetchServerPage(1, duplicateFilter, next, resultsWebsiteFilter);
               }}
               className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs rounded-md px-2 py-1"
             >
@@ -2106,8 +2151,13 @@ export const DiscoveryEngine: React.FC<DiscoveryEngineProps> = ({
                       <td className="py-2.5 px-3">
                         <div className="font-semibold text-slate-900 dark:text-white">{lead.companyName}</div>
                         <div className="text-[11px] text-slate-500 flex items-center gap-2">
-                          <span>{lead.sources?.[0]?.sourceName}</span>
-                          {sanitizeExternalUrl(lead.website) && (
+                          <span>
+                            {lead.sources?.[0]?.sourceName}
+                            {lead.sources && lead.sources.length > 1
+                              ? ` (+${lead.sources.length - 1} source${lead.sources.length > 2 ? 's' : ''})`
+                              : ''}
+                          </span>
+                          {sanitizeExternalUrl(lead.website) ? (
                             <a
                               href={sanitizeExternalUrl(lead.website)}
                               target="_blank"
@@ -2115,6 +2165,21 @@ export const DiscoveryEngine: React.FC<DiscoveryEngineProps> = ({
                               className="text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-0.5"
                             >
                               <span>{lead.domain || 'Website'}</span>
+                              <ExternalLink className="w-2.5 h-2.5" />
+                            </a>
+                          ) : lead.customFields?.websitePresence === 'no_website_listed' ? (
+                            <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                              No Website Listed
+                            </span>
+                          ) : null}
+                          {sanitizeExternalUrl(lead.customFields?.googleMapsUri) && (
+                            <a
+                              href={sanitizeExternalUrl(lead.customFields?.googleMapsUri)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-slate-600 dark:text-slate-300 hover:underline inline-flex items-center gap-0.5"
+                            >
+                              <span>Maps</span>
                               <ExternalLink className="w-2.5 h-2.5" />
                             </a>
                           )}
@@ -2213,6 +2278,9 @@ export const DiscoveryEngine: React.FC<DiscoveryEngineProps> = ({
                           <span className="text-slate-300 dark:text-slate-700">·</span>
                           <span className="text-slate-500 dark:text-slate-400">
                             {lead.sources?.[0]?.sourceName}
+                            {lead.sources && lead.sources.length > 1
+                              ? ` (+${lead.sources.length - 1} corroborated)`
+                              : ''}
                           </span>
                           {dup && dup.status !== 'unique' && (
                             <>
@@ -2271,6 +2339,20 @@ export const DiscoveryEngine: React.FC<DiscoveryEngineProps> = ({
                     </div>
                   )}
 
+                  {(lead.phone || lead.customFields?.googleRating) && (
+                    <div className="flex items-center gap-3 flex-wrap text-[11px] text-slate-600 dark:text-slate-300">
+                      {lead.phone && (
+                        <span className="font-mono">Tel: {lead.phone}</span>
+                      )}
+                      {lead.customFields?.googleRating && (
+                        <span className="font-medium text-amber-700 dark:text-amber-400">
+                          ★ {lead.customFields.googleRating}
+                          {lead.customFields.googleReviewCount ? ` (${lead.customFields.googleReviewCount})` : ''}
+                        </span>
+                      )}
+                    </div>
+                  )}
+
                   {dup?.note && (
                     <div className="text-[11px] text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 rounded-md px-2.5 py-1.5">
                       {dup.matchedLeadName ? `Matched "${dup.matchedLeadName}": ` : ''}
@@ -2280,8 +2362,8 @@ export const DiscoveryEngine: React.FC<DiscoveryEngineProps> = ({
                 </div>
 
                 <div className="flex items-center justify-between pt-3 mt-3 border-t border-slate-100 dark:border-slate-800">
-                  <div className="flex items-center gap-3">
-                    {sanitizeExternalUrl(lead.website) && (
+                  <div className="flex items-center gap-3 flex-wrap">
+                    {sanitizeExternalUrl(lead.website) ? (
                       <a
                         href={sanitizeExternalUrl(lead.website)}
                         target="_blank"
@@ -2290,6 +2372,22 @@ export const DiscoveryEngine: React.FC<DiscoveryEngineProps> = ({
                       >
                         <Globe2 className="w-3.5 h-3.5" />
                         <span>{lead.domain || 'Website'}</span>
+                        <ExternalLink className="w-2.5 h-2.5" />
+                      </a>
+                    ) : lead.customFields?.websitePresence === 'no_website_listed' ? (
+                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                        No Website Listed
+                      </span>
+                    ) : null}
+                    {sanitizeExternalUrl(lead.customFields?.googleMapsUri) && (
+                      <a
+                        href={sanitizeExternalUrl(lead.customFields?.googleMapsUri)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-xs text-slate-600 dark:text-slate-300 hover:underline flex items-center gap-1"
+                      >
+                        <MapPin className="w-3 h-3" />
+                        <span>Google Maps</span>
                         <ExternalLink className="w-2.5 h-2.5" />
                       </a>
                     )}

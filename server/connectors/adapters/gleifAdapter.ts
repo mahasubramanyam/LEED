@@ -105,8 +105,8 @@ const GLEIF_METADATA: ConnectorMetadata = {
       note: 'Open GLEIF API (60 req/min rate window per IP)',
       waitOnLimit: false,
     },
-    defaultPageSize: 20,
-    maxPageSize: 50,
+    defaultPageSize: 50,
+    maxPageSize: 100,
     dedupeWindowMs: 5000,
   },
   attribution: 'Global Legal Entity Identifier Foundation (GLEIF) — CC0 1.0 Public Domain',
@@ -197,7 +197,7 @@ export class GleifConnector implements IConnector {
     }
 
     const page = Math.max(1, request.page || 1);
-    const pageSize = Math.min(50, Math.max(1, request.pageSize || 20));
+    const pageSize = Math.min(100, Math.max(1, request.pageSize || GLEIF_METADATA.executionPolicy.defaultPageSize));
     const params = new URLSearchParams({
       'filter[entity.legalName]': query,
       'page[number]': String(page),
@@ -218,18 +218,78 @@ export class GleifConnector implements IConnector {
 
     const retrievedAt = new Date().toISOString();
     const rawList = Array.isArray(res.data?.data) ? res.data!.data : [];
+    const seenLeis = new Set<string>();
     const results: StandardizedConnectorResult[] = [];
     for (const item of rawList) {
       const normalized = this.normalizeResult(item, retrievedAt);
-      if (normalized) results.push(normalized);
+      if (normalized && !seenLeis.has(normalized.externalSourceId)) {
+        seenLeis.add(normalized.externalSourceId);
+        results.push(normalized);
+      }
+    }
+
+    let fulltextCount = 0;
+    const notes: string[] = [`Queried live GLEIF Global LEI Registry for "${query}".`];
+    const cityFilter = request.city?.trim().toLowerCase();
+
+    // Complement with GLEIF full-text index when legalName search returns fewer results than pageSize
+    if (results.length < pageSize && !context.signal.aborted) {
+      try {
+        const ftParams = new URLSearchParams({
+          'filter[fulltext]': request.city?.trim() ? `${query} ${request.city.trim()}` : query,
+          'page[number]': String(page),
+          'page[size]': String(pageSize),
+        });
+        if (request.countryCode && request.countryCode !== 'GLOBAL' && /^[A-Z]{2}$/i.test(request.countryCode)) {
+          ftParams.set('filter[entity.legalAddress.country]', request.countryCode.toUpperCase());
+        }
+        const ftRes = await executeRegistryJsonRequest<GleifListResponse>({
+          providerId: this.id,
+          url: `${GLEIF_BASE}/lei-records?${ftParams.toString()}`,
+          headers: { Accept: 'application/vnd.api+json' },
+          userAgent: context.userAgent,
+          timeoutMs: context.timeoutMs,
+          fetchFn: this.fetchFnOverride,
+        });
+        const ftList = Array.isArray(ftRes.data?.data) ? ftRes.data!.data : [];
+        fulltextCount = ftList.length;
+        for (const item of ftList) {
+          const normalized = this.normalizeResult(item, retrievedAt);
+          if (normalized && !seenLeis.has(normalized.externalSourceId)) {
+            seenLeis.add(normalized.externalSourceId);
+            results.push(normalized);
+          }
+        }
+        if (fulltextCount > 0) {
+          notes.push(`Supplemented with GLEIF full-text index (+${Math.max(0, results.length - rawList.length)} unique entities).`);
+        }
+      } catch {
+        // Non-fatal: keep legalName results if fulltext call is throttled
+      }
+    }
+
+    // Apply optional city filter non-destructively (prefer exact city matches if any exist)
+    let finalResults = results;
+    if (cityFilter) {
+      const cityMatched = results.filter((r) =>
+        (r.company.address?.city || '').toLowerCase().includes(cityFilter)
+      );
+      if (cityMatched.length > 0) {
+        finalResults = cityMatched;
+      } else if (results.length > 0) {
+        notes.push(`GLEIF returned ${results.length} LEI match(es) nationwide; none matched city "${request.city?.trim()}".`);
+      }
     }
 
     const pg = res.data?.meta?.pagination;
-    const totalItems = typeof pg?.total === 'number' ? pg.total : results.length;
+    const totalItems = Math.max(
+      finalResults.length,
+      typeof pg?.total === 'number' ? pg.total : finalResults.length
+    );
     const totalPages = typeof pg?.lastPage === 'number' ? pg.lastPage : Math.max(1, Math.ceil(totalItems / pageSize));
 
     return {
-      results,
+      results: finalResults.slice(0, Math.max(pageSize, 50)),
       pagination: {
         page: pg?.currentPage || page,
         pageSize: pg?.perPage || pageSize,
@@ -237,11 +297,11 @@ export class GleifConnector implements IConnector {
         totalPages,
         hasMore: page < totalPages,
       },
-      rawCount: rawList.length,
+      rawCount: rawList.length + fulltextCount,
       attribution: GLEIF_METADATA.attribution,
-      notes: [`Queried live GLEIF Global LEI Registry for "${query}".`],
+      notes,
       isLiveApi: true,
-      providerMetadata: { totalItems, currentPage: page },
+      providerMetadata: { totalItems, currentPage: page, fulltextCount },
     };
   }
 

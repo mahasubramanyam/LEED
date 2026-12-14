@@ -30,6 +30,29 @@ export interface SearchDirectoryProviderDoc {
 
 export const SEARCH_AND_DIRECTORY_PROVIDERS: SearchDirectoryProviderDoc[] = [
   {
+    id: 'google-maps-places-new',
+    connectorId: 'conn-google-places',
+    name: 'Google Maps Places API (New)',
+    category: 'maps_geo',
+    availability: 'available_configuration_required',
+    officialEndpoint: 'https://places.googleapis.com/v1/places:searchText',
+    documentationUrl:
+      'https://developers.google.com/maps/documentation/places/web-service/text-search?utm_campaign=gmp_mcp_codeassist_v1_aistudio',
+    authentication:
+      'Required: Google Maps Platform API key with Places API (New) enabled via GOOGLE_MAPS_API_KEY, VITE_GOOGLE_MAPS_API_KEY, or Credential Vault.',
+    pricingAndQuota:
+      'Usage billed per Google Cloud SKU tier controlled by explicit X-Goog-FieldMask; free Starter/Demo tier subject to daily quota limits.',
+    supportedCountriesAndLanguages:
+      'Global local business coverage excluding Google Maps Platform Prohibited Territories (CN, CU, IR, KP, SY, VN).',
+    queryAndPagination:
+      'Text Search (New) with regionCode, locationBias, website presence detection, and nextPageToken pagination (up to 60 places per query).',
+    rateLimits: 'Halts immediately on HTTP 429/403/400 without automatic retry loops.',
+    commercialUsage:
+      'Subject to Google Maps Platform Terms of Service and Service Specific Terms (refresh data via Place ID; do not scrape or train AI models).',
+    honestStatusNote:
+      'Live global local business discovery connector. Accurately identifies real local businesses with or without an official website.',
+  },
+  {
     id: 'brave-search-api',
     connectorId: 'conn-brave-search',
     name: 'Brave Web Search API',

@@ -58,6 +58,9 @@ export async function createSession(
     createdAt,
   };
 
+  if (dbManager.isConfigured() && !dbManager.isDbConnected()) {
+    await dbManager.ensureConnected();
+  }
   const pool = dbManager.getPool();
   if (pool && dbManager.isDbConnected()) {
     let client: pg.PoolClient | null = null;
@@ -88,6 +91,9 @@ export async function validateSession(rawToken: string): Promise<OwnerSession | 
   const tokenHash = hashSessionToken(rawToken);
   const now = new Date();
 
+  if (dbManager.isConfigured() && !dbManager.isDbConnected()) {
+    await dbManager.ensureConnected();
+  }
   const pool = dbManager.getPool();
   if (pool && dbManager.isDbConnected()) {
     let client: pg.PoolClient | null = null;

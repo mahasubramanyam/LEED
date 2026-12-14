@@ -87,7 +87,7 @@ const FR_METADATA: ConnectorMetadata = {
       note: 'Open API (7 req/sec official ceiling); polite client throttling enforced',
       waitOnLimit: false,
     },
-    defaultPageSize: 15,
+    defaultPageSize: 25,
     maxPageSize: 25,
     dedupeWindowMs: 5000,
   },
@@ -166,9 +166,12 @@ export class FrSireneConnector implements IConnector {
     }
 
     const page = Math.max(1, request.page || 1);
+    const requestedPageSize = request.city?.trim()
+      ? FR_METADATA.executionPolicy.maxPageSize
+      : request.pageSize || FR_METADATA.executionPolicy.defaultPageSize;
     const pageSize = Math.min(
       FR_METADATA.executionPolicy.maxPageSize,
-      Math.max(1, request.pageSize || FR_METADATA.executionPolicy.defaultPageSize)
+      Math.max(1, requestedPageSize)
     );
 
     const cleanDigits = query.replace(/\s+/g, '');
@@ -226,6 +229,10 @@ export class FrSireneConnector implements IConnector {
     const regionFilter = request.region?.trim().toLowerCase();
     const industryFilter = (request.industry || request.category || request.businessType || '').trim().toLowerCase();
 
+    const notes: string[] = [];
+    const isNafLikeFilter =
+      Boolean(industryFilter) && (/^\d{2}\.?\d{0,2}[a-z]?$/i.test(industryFilter) || /^[a-u]$/i.test(industryFilter));
+
     const filtered = items.filter((item) => {
       if (isExactIdentifierQuery && targetSiren) {
         const itemSiren = (item.siren || '').replace(/\s+/g, '');
@@ -248,12 +255,18 @@ export class FrSireneConnector implements IConnector {
       if (regionFilter && !(siege?.region || siege?.departement || '').toLowerCase().includes(regionFilter)) {
         return false;
       }
-      if (industryFilter) {
+      if (isNafLikeFilter) {
         const hay = `${item.activite_principale || ''} ${item.section_activite_principale || ''} ${item.nature_juridique || ''}`.toLowerCase();
         if (!hay.includes(industryFilter)) return false;
       }
       return true;
     });
+
+    if (industryFilter && !isNafLikeFilter && items.length > 0) {
+      notes.push(
+        `France SIRENE classifies activities by French NAF codes (e.g. 62.01Z) rather than English text; text industry filter "${industryFilter}" was not used to discard matching French companies.`
+      );
+    }
 
     const results = filtered
       .map((item) => this.normalizeResult(item, retrievedAt))
@@ -275,7 +288,7 @@ export class FrSireneConnector implements IConnector {
       },
       rawCount: items.length,
       attribution: FR_METADATA.attribution,
-      notes: [],
+      notes,
       isLiveApi: true,
       providerMetadata: {
         queryUrl: url.toString(),

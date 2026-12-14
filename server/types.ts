@@ -666,6 +666,7 @@ import type {
   ConnectorCapability,
   ConnectorConfigRecord,
   ConnectorCredentialStatus,
+  ConnectorDisplayStatus,
   ConnectorErrorCategory,
   ConnectorHealthState,
   CredentialRequirement,
@@ -689,6 +690,7 @@ export interface ConnectorStatus {
   capabilities?: ConnectorCapability[];
   status: 'healthy' | 'configured' | 'unconfigured' | 'degraded' | 'rate_limited';
   healthState?: ConnectorHealthState;
+  displayStatus?: ConnectorDisplayStatus;
   operational?: boolean;
   healthSummary?: string;
   authType: 'none_open' | 'api_key' | 'environment' | 'basic_auth' | 'oauth2';
@@ -758,6 +760,7 @@ export interface DiscoverySearchRequest {
   connectorIds?: string[];
   sourceCategories?: SourceCategory[];
   verificationFilter?: 'all' | 'officially_verified' | 'official_website' | 'directory_listed' | 'search_engine';
+  websiteFilter?: 'all' | 'without_website' | 'with_website';
   selectionMode?: 'auto' | 'manual';
   autoSave?: boolean;
   duplicatePolicy?: 'skip' | 'merge_preserve_crm';
@@ -851,10 +854,12 @@ export interface DiscoverySearchResponse {
     language?: string;
     sourceCategories?: SourceCategory[];
     verificationFilter?: string;
+    websiteFilter?: 'all' | 'without_website' | 'with_website';
     radiusKm?: number;
     coordinates?: { lat: number; lon: number };
     regionSupportedByConnector: boolean;
   };
+  gmpQuotaExceeded?: boolean;
   coalesced?: boolean;
   cancelled?: boolean;
   durationMs: number;

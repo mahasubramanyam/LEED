@@ -83,6 +83,9 @@ export class OwnerService {
    * When PostgreSQL is configured and connected, owner_users in PostgreSQL is the exclusive source of truth.
    */
   public async isOwnerInitialized(): Promise<boolean> {
+    if (dbManager.isConfigured() && !dbManager.isDbConnected()) {
+      await dbManager.ensureConnected();
+    }
     const pool = dbManager.getPool();
     if (pool && dbManager.isDbConnected()) {
       let client: pg.PoolClient | null = null;
@@ -172,6 +175,9 @@ export class OwnerService {
       };
 
       // 4. Atomic Database Insert with DB-level Singleton Constraint
+      if (dbManager.isConfigured() && !dbManager.isDbConnected()) {
+        await dbManager.ensureConnected();
+      }
       const pool = dbManager.getPool();
       if (pool && dbManager.isDbConnected()) {
         let client: pg.PoolClient | null = null;
@@ -250,6 +256,9 @@ export class OwnerService {
     let targetOwner: StoredOwner | null = null;
 
     // When PostgreSQL is connected, authenticate exclusively against owner_users
+    if (dbManager.isConfigured() && !dbManager.isDbConnected()) {
+      await dbManager.ensureConnected();
+    }
     const pool = dbManager.getPool();
     if (pool && dbManager.isDbConnected()) {
       let client: pg.PoolClient | null = null;
@@ -258,7 +267,7 @@ export class OwnerService {
         const res = await client.query(
           `SELECT id, email, password_hash as "passwordHash", full_name as "fullName",
                   role, is_active as "isActive", created_at as "createdAt", updated_at as "updatedAt"
-           FROM owner_users WHERE email = $1 AND is_active = TRUE`,
+           FROM owner_users WHERE LOWER(email) = $1 AND is_active = TRUE`,
           [normalizedEmail]
         );
         if (res.rows.length > 0) {
@@ -274,7 +283,7 @@ export class OwnerService {
     } else if (!dbManager.isConfigured()) {
       // Check fallback store ONLY when database is not configured
       this.loadFallbackOwner();
-      if (this.fallbackOwner && this.fallbackOwner.email === normalizedEmail) {
+      if (this.fallbackOwner && this.fallbackOwner.email.trim().toLowerCase() === normalizedEmail) {
         targetOwner = this.fallbackOwner;
       }
     } else {
@@ -339,6 +348,9 @@ export class OwnerService {
     }
 
     let ownerRecord: StoredOwner | null = null;
+    if (dbManager.isConfigured() && !dbManager.isDbConnected()) {
+      await dbManager.ensureConnected();
+    }
     const pool = dbManager.getPool();
 
     if (pool && dbManager.isDbConnected()) {
@@ -422,6 +434,9 @@ export class OwnerService {
    * Resolves owner user from a valid session.
    */
   public async getOwnerBySession(session: OwnerSession): Promise<OwnerUser | null> {
+    if (dbManager.isConfigured() && !dbManager.isDbConnected()) {
+      await dbManager.ensureConnected();
+    }
     const pool = dbManager.getPool();
     if (pool && dbManager.isDbConnected()) {
       let client: pg.PoolClient | null = null;

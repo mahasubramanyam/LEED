@@ -154,7 +154,7 @@ const SG_ACRA_METADATA: ConnectorMetadata = {
       note: 'Open data.gov.sg CKAN DataStore API, client-throttled to 25 req/min',
       waitOnLimit: false,
     },
-    defaultPageSize: 15,
+    defaultPageSize: 25,
     maxPageSize: 50,
     dedupeWindowMs: 5000,
   },
@@ -778,7 +778,11 @@ export class SgAcraConnector implements IConnector {
       }
 
       const retrievedAt = new Date().toISOString();
-      const applyLocalIndustryFilter = Boolean(industryFilter) && !/^\d{5}$/.test(industryFilter);
+      const datasetHasSsicFields = records.some(
+        (rec) => Boolean(rec.primary_ssic_description || rec.primary_ssic_code)
+      );
+      const applyLocalIndustryFilter =
+        Boolean(industryFilter) && !/^\d{5}$/.test(industryFilter) && datasetHasSsicFields;
       const filtered = records.filter((rec) => {
         const post = (rec.reg_postal_code || rec.postal_code || '').toLowerCase();
         if (postalFilter && !post.startsWith(postalFilter)) return false;
@@ -812,6 +816,11 @@ export class SgAcraConnector implements IConnector {
       const notes: string[] = [];
       if (request.region?.trim()) {
         notes.push(`Singapore is a city-state; region filter "${request.region.trim()}" is not required.`);
+      }
+      if (industryFilter && !datasetHasSsicFields && records.length > 0) {
+        notes.push(
+          `Singapore ACRA open CKAN dataset does not expose SSIC industry text columns; industry filter "${industryFilter}" was not used to discard matching UEN records.`
+        );
       }
       for (const u of unsupportedFilters) {
         notes.push(`Unsupported filter "${u.field}" (value: "${u.value}") was not applied: ${u.reason}`);

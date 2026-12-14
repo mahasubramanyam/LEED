@@ -185,7 +185,7 @@ const WIKIDATA_METADATA: ConnectorMetadata = {
       note: 'Open Wikimedia API fair-use policy with descriptive User-Agent',
       waitOnLimit: true,
     },
-    defaultPageSize: 15,
+    defaultPageSize: 25,
     maxPageSize: 30,
     dedupeWindowMs: 5000,
   },
@@ -282,16 +282,13 @@ export class WikidataConnector implements IConnector {
     request: ConnectorSearchRequest,
     context: ConnectorExecutionContext
   ): Promise<ConnectorSearchResponse> {
-    const query = [
-      request.query?.trim(),
-      request.industry?.trim(),
-      request.city?.trim(),
-    ]
-      .filter(Boolean)
-      .join(' ')
-      .trim();
+    const baseQuery = (request.query || '').trim();
+    const industryTerm = (request.industry || request.category || request.businessType || '').trim();
+    const cityTerm = (request.city || '').trim();
+    const fullTextQuery = [baseQuery, industryTerm, cityTerm].filter(Boolean).join(' ').trim();
+    const prefixQuery = baseQuery || industryTerm || cityTerm;
 
-    if (!query) {
+    if (!prefixQuery) {
       throw new ConnectorError({
         category: 'invalid_request',
         providerId: this.id,
@@ -301,16 +298,26 @@ export class WikidataConnector implements IConnector {
     }
 
     const page = Math.max(1, request.page || 1);
-    const limit = Math.min(30, Math.max(1, request.pageSize || 15));
+    const limit = Math.min(30, Math.max(1, request.pageSize || WIKIDATA_METADATA.executionPolicy.defaultPageSize));
     const offset = (page - 1) * limit;
     const lang =
       typeof request.filters?.language === 'string' && /^[a-z]{2}$/i.test(request.filters.language.trim())
         ? request.filters.language.trim().toLowerCase()
         : 'en';
 
+    const candidateIdSet = new Set<string>();
+    const addCandidateIds = (ids: string[]) => {
+      for (const id of ids) {
+        if (/^Q\d+$/.test(id) && candidateIdSet.size < 30) {
+          candidateIdSet.add(id);
+        }
+      }
+    };
+
+    // 1. Exact/prefix entity search using clean primary query (never concatenated with industry/city)
     const searchParams = new URLSearchParams({
       action: 'wbsearchentities',
-      search: query,
+      search: prefixQuery,
       language: lang,
       type: 'item',
       limit: String(limit),
@@ -328,45 +335,103 @@ export class WikidataConnector implements IConnector {
     });
 
     const hits = Array.isArray(searchRes.data?.search) ? searchRes.data!.search : [];
-    const candidateIds = hits
+    const prefixIds = hits
       .filter((h) => {
         const desc = (h.description || '').toLowerCase();
         if (!desc) return true;
         return !NON_BUSINESS_DESCRIPTION_TERMS.some((term) => desc.includes(term));
       })
-      .map((h) => h.id)
-      .slice(0, 30);
+      .map((h) => h.id);
+    addCandidateIds(prefixIds);
 
+    let cirrusCount = 0;
+    const notes: string[] = [];
+
+    // 2. Full-text CirrusSearch complement when prefix search yields few results or topic/industry filters are present
+    const shouldRunCirrus =
+      candidateIdSet.size < Math.min(12, limit) ||
+      Boolean(industryTerm) ||
+      Boolean(cityTerm) ||
+      prefixQuery.includes(' ');
+    if (shouldRunCirrus && !context.signal.aborted) {
+      try {
+        const srSearchQuery = `${fullTextQuery} company OR corporation OR enterprise OR manufacturer`;
+        const cirrusParams = new URLSearchParams({
+          action: 'query',
+          list: 'search',
+          srnamespace: '0',
+          srsearch: srSearchQuery,
+          srlimit: String(Math.min(25, limit)),
+          sroffset: String(offset),
+          format: 'json',
+        });
+        const cirrusRes = await executeRegistryJsonRequest<{
+          query?: { search?: Array<{ title?: string; snippet?: string }> };
+        }>({
+          providerId: this.id,
+          url: `${WIKIDATA_API}?${cirrusParams.toString()}`,
+          userAgent: context.userAgent,
+          timeoutMs: context.timeoutMs,
+          fetchFn: this.fetchFnOverride,
+          dnsLookupAll: this.dnsLookupOverride,
+        });
+        const cirrusHits = Array.isArray(cirrusRes.data?.query?.search) ? cirrusRes.data!.query!.search! : [];
+        cirrusCount = cirrusHits.length;
+        addCandidateIds(
+          cirrusHits
+            .filter((h) => {
+              const snip = (h.snippet || '').toLowerCase();
+              return !NON_BUSINESS_DESCRIPTION_TERMS.some((term) => snip.includes(term));
+            })
+            .map((h) => String(h.title || ''))
+        );
+      } catch {
+        // Non-fatal: keep prefix matches if CirrusSearch is unavailable or throttled
+      }
+    }
+
+    const candidateIds = Array.from(candidateIdSet).slice(0, 30);
     if (candidateIds.length === 0) {
       return {
         results: [],
         pagination: { page, pageSize: limit, hasMore: false },
-        rawCount: hits.length,
+        rawCount: hits.length + cirrusCount,
         attribution: WIKIDATA_METADATA.attribution,
-        notes: [`No business organization entries matched "${query}" in Wikidata.`],
+        notes: [`No business organization entries matched "${fullTextQuery}" in Wikidata.`],
         isLiveApi: true,
       };
     }
 
-    const entityParams = new URLSearchParams({
-      action: 'wbgetentities',
-      ids: candidateIds.join('|'),
-      props: 'labels|descriptions|claims|sitelinks',
-      languages: `${lang}|en`,
-      format: 'json',
-    });
-
-    const entitiesRes = await executeRegistryJsonRequest<WikidataEntitiesResponse>({
-      providerId: this.id,
-      url: `${WIKIDATA_API}?${entityParams.toString()}`,
-      userAgent: context.userAgent,
-      timeoutMs: context.timeoutMs,
-      fetchFn: this.fetchFnOverride,
-      dnsLookupAll: this.dnsLookupOverride,
-    });
+    // Fetch entity details in small chunks without bloated all-language sitelinks to avoid 350KB truncation
+    const entities: Record<string, WikidataEntity> = {};
+    const chunkSize = 8;
+    for (let i = 0; i < candidateIds.length; i += chunkSize) {
+      if (context.signal.aborted) break;
+      const chunk = candidateIds.slice(i, i + chunkSize);
+      const entityParams = new URLSearchParams({
+        action: 'wbgetentities',
+        ids: chunk.join('|'),
+        props: 'labels|descriptions|claims',
+        languages: `${lang}|en`,
+        format: 'json',
+      });
+      try {
+        const entitiesRes = await executeRegistryJsonRequest<WikidataEntitiesResponse>({
+          providerId: this.id,
+          url: `${WIKIDATA_API}?${entityParams.toString()}`,
+          userAgent: context.userAgent,
+          timeoutMs: context.timeoutMs,
+          maxBytes: 1536 * 1024,
+          fetchFn: this.fetchFnOverride,
+          dnsLookupAll: this.dnsLookupOverride,
+        });
+        Object.assign(entities, entitiesRes.data?.entities || {});
+      } catch {
+        // Continue with other chunks if an oversized/malformed entity chunk fails
+      }
+    }
 
     const retrievedAt = new Date().toISOString();
-    const entities = entitiesRes.data?.entities || {};
     const targetCountry =
       request.countryCode && request.countryCode !== 'GLOBAL' ? request.countryCode.toUpperCase() : undefined;
 
@@ -384,18 +449,22 @@ export class WikidataConnector implements IConnector {
       results.push(normalized);
     }
 
+    notes.push(
+      `Queried open CC0 Wikidata Directory for "${fullTextQuery}" (${results.length} organization(s) verified from ${candidateIds.length} candidates).`
+    );
+
     return {
       results,
       pagination: {
         page,
         pageSize: limit,
-        hasMore: Boolean(searchRes.data?.['search-continue']) && hits.length >= limit,
+        hasMore: (Boolean(searchRes.data?.['search-continue']) && hits.length >= limit) || cirrusCount >= limit,
       },
-      rawCount: hits.length,
+      rawCount: hits.length + cirrusCount,
       attribution: WIKIDATA_METADATA.attribution,
-      notes: [`Queried open CC0 Wikidata Directory for "${query}".`],
+      notes,
       isLiveApi: true,
-      providerMetadata: { query, language: lang },
+      providerMetadata: { query: fullTextQuery, language: lang, cirrusCount },
     };
   }
 
@@ -416,7 +485,7 @@ export class WikidataConnector implements IConnector {
     const params = new URLSearchParams({
       action: 'wbgetentities',
       ids: qid,
-      props: 'labels|descriptions|claims|sitelinks',
+      props: 'labels|descriptions|claims',
       languages: 'en',
       format: 'json',
     });
@@ -426,6 +495,7 @@ export class WikidataConnector implements IConnector {
       url: `${WIKIDATA_API}?${params.toString()}`,
       userAgent: context.userAgent,
       timeoutMs: context.timeoutMs,
+      maxBytes: 1536 * 1024,
       fetchFn: this.fetchFnOverride,
       dnsLookupAll: this.dnsLookupOverride,
     });

@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
-import { ShieldCheck, Lock, User, Mail, AlertTriangle, KeyRound, CheckCircle2, X } from 'lucide-react';
-import { apiFetch } from '../utils/apiFetch.ts';
+import { ShieldCheck, Lock, User, Mail, AlertTriangle, KeyRound, CheckCircle2, X, Eye, EyeOff } from 'lucide-react';
+import { apiFetch, setSessionToken } from '../utils/apiFetch.ts';
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -39,6 +39,16 @@ export function buildOwnerSetupPayload(input: OwnerSetupPayloadInput): OwnerSetu
   return payload;
 }
 
+async function parseJsonSafe(res: Response): Promise<any> {
+  const text = await res.text();
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { error: res.ok ? 'Unexpected server response.' : `Server error (${res.status}). Please try again.` };
+  }
+}
+
 export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, mode: initialMode, onClose, onSuccess }) => {
   const [mode, setMode] = useState<'setup' | 'login' | 'change_password'>(initialMode);
   const [fullName, setFullName] = useState('');
@@ -47,6 +57,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, mode: initialMode,
   const [confirmPassword, setConfirmPassword] = useState('');
   const [currentPassword, setCurrentPassword] = useState('');
   const [setupSecret, setSetupSecret] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -56,6 +67,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, mode: initialMode,
     setError(null);
     setSuccessMsg(null);
     setSetupSecret('');
+    setShowPassword(false);
   }, [initialMode]);
 
   React.useEffect(() => {
@@ -64,6 +76,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, mode: initialMode,
       setPassword('');
       setConfirmPassword('');
       setCurrentPassword('');
+      setShowPassword(false);
       setError(null);
       setSuccessMsg(null);
     }
@@ -79,7 +92,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, mode: initialMode,
 
     try {
       if (mode === 'setup') {
-        if (!fullName.trim() || !email.trim() || !password) {
+        const trimmedEmail = email.trim();
+        const trimmedName = fullName.trim();
+        if (!trimmedName || !trimmedEmail || !password) {
           throw new Error('Please fill out all fields');
         }
         if (password.length < 8) {
@@ -98,7 +113,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, mode: initialMode,
           ),
         });
 
-        const data = await res.json();
+        const data = await parseJsonSafe(res);
         if (!res.ok) throw new Error(data.error || 'Owner setup failed');
 
         setSetupSecret('');
@@ -106,7 +121,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, mode: initialMode,
         setConfirmPassword('');
         onSuccess(data.owner, data.token);
       } else if (mode === 'login') {
-        if (!email.trim() || !password) {
+        const trimmedEmail = email.trim();
+        if (!trimmedEmail || !password) {
           throw new Error('Email and password are required');
         }
 
@@ -114,12 +130,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, mode: initialMode,
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           credentials: 'include',
-          body: JSON.stringify({ email, password }),
+          body: JSON.stringify({ email: trimmedEmail, password }),
         });
 
-        const data = await res.json();
+        const data = await parseJsonSafe(res);
         if (!res.ok) throw new Error(data.error || 'Authentication failed');
 
+        setPassword('');
         onSuccess(data.owner, data.token);
       } else if (mode === 'change_password') {
         if (!currentPassword || !password) {
@@ -138,11 +155,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, mode: initialMode,
           body: JSON.stringify({ currentPassword, newPassword: password }),
         });
 
-        const data = await res.json();
+        const data = await parseJsonSafe(res);
         if (!res.ok) throw new Error(data.error || 'Failed to change password');
 
         if (data.token) {
-          localStorage.setItem('leed_session_token', data.token);
+          setSessionToken(data.token);
         }
 
         setSuccessMsg('Password updated. Other active sessions have been revoked.');
@@ -252,6 +269,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, mode: initialMode,
                 <input
                   type="email"
                   required
+                  autoComplete="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="owner@domain.com"
@@ -287,13 +305,22 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, mode: initialMode,
             <div className="relative">
               <Lock className="w-4 h-4 text-slate-500 dark:text-[#C9A7A7] absolute left-3 top-2.5" />
               <input
-                type="password"
+                type={showPassword ? 'text' : 'password'}
                 required
+                autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••"
-                className="w-full pl-9 pr-3 py-2 bg-slate-50 dark:bg-[#240202] border border-slate-300 dark:border-[#8C2828] rounded-lg text-sm font-medium text-slate-950 dark:text-[#FAF4F4] placeholder:text-slate-500 dark:placeholder:text-[#C9A7A7] focus:outline-none focus:border-[#CE0404]"
+                className="w-full pl-9 pr-10 py-2 bg-slate-50 dark:bg-[#240202] border border-slate-300 dark:border-[#8C2828] rounded-lg text-sm font-medium text-slate-950 dark:text-[#FAF4F4] placeholder:text-slate-500 dark:placeholder:text-[#C9A7A7] focus:outline-none focus:border-[#CE0404]"
               />
+              <button
+                type="button"
+                onClick={() => setShowPassword((prev) => !prev)}
+                aria-label={showPassword ? 'Hide password' : 'Show password'}
+                className="absolute right-2.5 top-2 p-0.5 text-slate-500 hover:text-slate-800 dark:text-[#C9A7A7] dark:hover:text-white transition-colors"
+              >
+                {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
             </div>
             {password && password.length < 8 && (
               <p className="text-xs font-medium text-[#CE0404] dark:text-[#FF9492] mt-1">

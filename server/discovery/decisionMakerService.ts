@@ -696,6 +696,195 @@ async function discoverFromCompaniesHouseOfficers(
 }
 
 // ---------------------------------------------------------------------------
+// Source 3b: France SIRENE Official Dirigeants API (recherche-entreprises.api.gouv.fr — Open Public)
+// ---------------------------------------------------------------------------
+function mapFrQualiteToRole(qualite: string): { relationshipType: string; title: string } {
+  const q = qualite.toLowerCase();
+  if (q.includes('président') || q.includes('president')) {
+    return { relationshipType: 'president', title: qualite };
+  }
+  if (q.includes('directeur général') || q.includes('directeur general')) {
+    return { relationshipType: 'managing_director', title: qualite };
+  }
+  if (q.includes('gérant') || q.includes('gerant')) {
+    return { relationshipType: 'managing_director', title: qualite };
+  }
+  if (q.includes('fondateur')) {
+    return { relationshipType: 'founder', title: qualite };
+  }
+  if (q.includes('administrateur') || q.includes('membre du conseil') || q.includes('directoire')) {
+    return { relationshipType: 'board_member', title: qualite };
+  }
+  return { relationshipType: 'director', title: qualite || 'Dirigeant' };
+}
+
+function formatFrPersonName(prenoms?: string | null, nom?: string | null): string {
+  const toTitle = (s: string) =>
+    s
+      .trim()
+      .toLowerCase()
+      .replace(/(^|[\s-])([a-zà-öø-ÿ])/g, (_m, p1, p2) => `${p1}${p2.toUpperCase()}`);
+  const first = prenoms ? toTitle(prenoms) : '';
+  const last = nom ? toTitle(nom) : '';
+  return [first, last].filter(Boolean).join(' ').trim();
+}
+
+async function discoverFromFrSireneDirigeants(
+  req: DecisionMakerDiscoveryRequest,
+  deps: DecisionMakerDeps,
+  retrievedAt: string
+): Promise<{ candidates: RawDiscoveredPerson[]; summary: DecisionMakerSourceSummary }> {
+  const cc = (req.countryCode || '').toUpperCase().trim();
+  const cleanDigits = (req.registrationNumber || '').replace(/\s+/g, '');
+  const isFrenchSirenOrSiret =
+    (req.registrationType === 'FR_SIREN' || req.registrationType === 'FR_SIRET' || cc === 'FR') &&
+    /^\d{9}$|^\d{14}$/.test(cleanDigits);
+
+  if (cc !== 'FR' && !isFrenchSirenOrSiret) {
+    return {
+      candidates: [],
+      summary: {
+        sourceId: 'conn-fr-sirene',
+        sourceName: 'France SIRENE Dirigeants (Official Registry)',
+        status: 'skipped_not_applicable',
+        candidatesFound: 0,
+        message: 'France SIRENE dirigeants registry applies only to French (FR) companies.',
+      },
+    };
+  }
+
+  try {
+    const queryTerm = isFrenchSirenOrSiret ? cleanDigits.slice(0, 9) : req.companyName.trim();
+    const apiUrl = `https://recherche-entreprises.api.gouv.fr/search?q=${encodeURIComponent(queryTerm)}&per_page=3`;
+    const res = await executeRegistryJsonRequest<{
+      results?: Array<{
+        siren?: string;
+        nom_complet?: string;
+        nom_raison_sociale?: string;
+        dirigeants?: Array<{
+          nom?: string | null;
+          prenoms?: string | null;
+          qualite?: string | null;
+          type_dirigeant?: string | null;
+          denomination?: string | null;
+        }>;
+      }>;
+    }>({
+      providerId: 'conn-fr-sirene',
+      url: apiUrl,
+      userAgent: deps.userAgent || 'GlobalLeadEngine/11.0',
+      timeoutMs: 9000,
+      fetchFn: deps.fetchFn,
+      dnsLookupAll: deps.dnsLookupAll,
+    });
+
+    const items = Array.isArray(res.data?.results) ? res.data!.results! : [];
+    const targetSiren = isFrenchSirenOrSiret ? cleanDigits.slice(0, 9) : undefined;
+    const normCompany = req.companyName.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+    const matched =
+      items.find((it) => targetSiren && (it.siren || '').replace(/\s+/g, '') === targetSiren) ||
+      items.find((it) => {
+        const n = (it.nom_complet || it.nom_raison_sociale || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+        return Boolean(n && normCompany && (n.includes(normCompany) || normCompany.includes(n)));
+      }) ||
+      items[0];
+
+    if (!matched || !Array.isArray(matched.dirigeants) || matched.dirigeants.length === 0) {
+      return {
+        candidates: [],
+        summary: {
+          sourceId: 'conn-fr-sirene',
+          sourceName: 'France SIRENE Dirigeants (Official Registry)',
+          status: 'no_results',
+          candidatesFound: 0,
+          message: `No statutory dirigeants published in France SIRENE for "${req.companyName}".`,
+        },
+      };
+    }
+
+    const siren = matched.siren || targetSiren || '';
+    const sourceUrl = siren
+      ? `https://annuaire-entreprises.data.gouv.fr/entreprise/${encodeURIComponent(siren)}`
+      : 'https://annuaire-entreprises.data.gouv.fr/';
+
+    const candidates: RawDiscoveredPerson[] = [];
+    for (const dir of matched.dirigeants) {
+      // Only extract natural persons (personne physique); skip corporate holding directors
+      if (dir.type_dirigeant && dir.type_dirigeant !== 'personne physique') continue;
+      const fullName = formatFrPersonName(dir.prenoms, dir.nom);
+      if (!fullName || fullName.split(/\s+/).length < 2) continue;
+      const mapped = mapFrQualiteToRole(dir.qualite || 'Dirigeant');
+      const role = classifyDecisionMakerRole({
+        rawRelationshipType: mapped.relationshipType,
+        rawJobTitle: mapped.title,
+      });
+
+      candidates.push({
+        fullName,
+        ...splitNameParts(fullName),
+        jobTitle: mapped.title,
+        department: role.department,
+        relationshipType: role.relationshipType,
+        decisionMakerCategory: role.category,
+        seniority: role.seniority,
+        decisionMakingFunction: role.functionArea,
+        countryCode: 'FR',
+        employmentStatus: 'current',
+        firstObservedAt: retrievedAt,
+        lastObservedAt: retrievedAt,
+        sourceName: 'France Annuaire des Entreprises / INSEE SIRENE',
+        sourceType: 'official_registry',
+        sourceUrl,
+        connectorId: 'conn-fr-sirene',
+        verificationTier: 'officially_verified',
+        confidenceScore: 93,
+        isExplicitlyPublished: true,
+        provenanceNotes: [
+          `Official French corporate officer filing (${mapped.title}) for SIREN ${siren || 'matched entity'} via Annuaire des Entreprises (Etalab Open Licence 2.0).`,
+        ],
+        attributeProvenance: buildAttributeProvenance(
+          {
+            fullName,
+            jobTitle: mapped.title,
+          },
+          {
+            sourceType: 'official_registry',
+            sourceName: 'France Annuaire des Entreprises / INSEE SIRENE',
+            sourceUrl,
+            connectorId: 'conn-fr-sirene',
+            retrievedAt,
+            method: 'fr_sirene_dirigeants_api',
+          }
+        ),
+      });
+    }
+
+    return {
+      candidates,
+      summary: {
+        sourceId: 'conn-fr-sirene',
+        sourceName: 'France SIRENE Dirigeants (Official Registry)',
+        status: candidates.length > 0 ? 'success' : 'no_results',
+        candidatesFound: candidates.length,
+        message: `Retrieved ${candidates.length} statutory officer(s) from France SIRENE${siren ? ` (SIREN ${siren})` : ''}.`,
+      },
+    };
+  } catch (err: unknown) {
+    return {
+      candidates: [],
+      summary: {
+        sourceId: 'conn-fr-sirene',
+        sourceName: 'France SIRENE Dirigeants (Official Registry)',
+        status: 'error',
+        candidatesFound: 0,
+        message: redactSecrets(err instanceof Error ? err.message : String(err)),
+      },
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Source 4: Wikidata Key Corporate People (P112 Founder, P169 CEO, P488 Chair, P3320 Board)
 // ---------------------------------------------------------------------------
 async function discoverFromWikidataPeople(
@@ -742,7 +931,8 @@ async function discoverFromWikidataPeople(
       providerId: 'conn-wikidata',
       url: entUrl,
       userAgent: deps.userAgent || 'GlobalLeadEngine/11.0',
-      timeoutMs: 8000,
+      timeoutMs: 10000,
+      maxBytes: 1536 * 1024,
       fetchFn: deps.fetchFn,
       dnsLookupAll: deps.dnsLookupAll,
     });
@@ -1422,7 +1612,7 @@ export async function discoverCompanyDecisionMakers(
   const shouldRun = (id: string) =>
     (!allowedSourceSet || allowedSourceSet.has(id)) && isConnectorEnabled(id, registry, deps.configs);
 
-  const [aiQueryPlan, webRes, brregRes, chRes, wdRes, ocRes, apolloRes, searchRes] = await Promise.all([
+  const [aiQueryPlan, webRes, brregRes, frRes, chRes, wdRes, ocRes, apolloRes, searchRes] = await Promise.all([
     generateDecisionMakerQueriesWithAi({
       companyName: req.companyName,
       domain: req.domain,
@@ -1451,6 +1641,18 @@ export async function discoverCompanyDecisionMakers(
           summary: {
             sourceId: 'conn-brreg',
             sourceName: 'Norway Brreg Roller Registry',
+            status: 'skipped_not_applicable' as const,
+            candidatesFound: 0,
+            message: 'Excluded by source selection or disabled.',
+          },
+        }),
+    shouldRun('conn-fr-sirene')
+      ? discoverFromFrSireneDirigeants(req, deps, retrievedAt)
+      : Promise.resolve({
+          candidates: [],
+          summary: {
+            sourceId: 'conn-fr-sirene',
+            sourceName: 'France SIRENE Dirigeants (Official Registry)',
             status: 'skipped_not_applicable' as const,
             candidatesFound: 0,
             message: 'Excluded by source selection or disabled.',
@@ -1522,6 +1724,7 @@ export async function discoverCompanyDecisionMakers(
 
   const rawAll: RawDiscoveredPerson[] = [
     ...brregRes.candidates,
+    ...frRes.candidates,
     ...chRes.candidates,
     ...webRes.candidates,
     ...apolloRes.candidates,
@@ -1703,6 +1906,7 @@ export async function discoverCompanyDecisionMakers(
   const sourceSummaries: DecisionMakerSourceSummary[] = [
     webRes.summary,
     brregRes.summary,
+    frRes.summary,
     chRes.summary,
     wdRes.summary,
     ocRes.summary,

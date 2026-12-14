@@ -101,7 +101,7 @@ const US_SEC_METADATA: ConnectorMetadata = {
       note: 'SEC Fair Access policy: <= 10 req/sec with declared User-Agent (throttled to 8 req/sec)',
       waitOnLimit: true,
     },
-    defaultPageSize: 10,
+    defaultPageSize: 20,
     maxPageSize: 25,
     dedupeWindowMs: 5000,
   },
@@ -322,29 +322,39 @@ export class UsSecEdgarConnector implements IConnector {
 
     const allRows = await this.getTickerIndex(context);
     const qLower = query.toLowerCase();
+    const qTokens = qLower
+      .split(/\s+/)
+      .map((t) => t.trim())
+      .filter((t) => t.length >= 2);
     const matchedRows = allRows.filter((row) => {
       const titleLower = row.title.toLowerCase();
       const tickerLower = (row.ticker || '').toLowerCase();
-      return tickerLower === qLower || titleLower.includes(qLower);
+      if (tickerLower === qLower || titleLower.includes(qLower)) return true;
+      if (qTokens.length > 1) {
+        return qTokens.every((tok) => titleLower.includes(tok));
+      }
+      return false;
     });
 
     // Prioritize exact ticker or prefix matches
     matchedRows.sort((a, b) => {
-      const aExact = a.ticker?.toLowerCase() === qLower ? 2 : a.title.toLowerCase().startsWith(qLower) ? 1 : 0;
-      const bExact = b.ticker?.toLowerCase() === qLower ? 2 : b.title.toLowerCase().startsWith(qLower) ? 1 : 0;
+      const aExact = a.ticker?.toLowerCase() === qLower ? 3 : a.title.toLowerCase().startsWith(qLower) ? 2 : a.title.toLowerCase().includes(qLower) ? 1 : 0;
+      const bExact = b.ticker?.toLowerCase() === qLower ? 3 : b.title.toLowerCase().startsWith(qLower) ? 2 : b.title.toLowerCase().includes(qLower) ? 1 : 0;
       return bExact - aExact;
     });
 
     const totalItems = matchedRows.length;
     const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
     const offset = (page - 1) * pageSize;
-    const pageSlice = matchedRows.slice(offset, offset + pageSize);
+    const hasLocalGeoFilter = Boolean(request.city?.trim() || request.region?.trim() || request.postalCode?.trim());
+    const fetchWindow = hasLocalGeoFilter ? Math.min(25, Math.max(pageSize, 20)) : pageSize;
+    const pageSlice = matchedRows.slice(offset, offset + fetchWindow);
 
-    // Fetch authoritative SEC submission profiles for the current page (bounded batch)
+    // Fetch authoritative SEC submission profiles for the current page (bounded batch respecting SEC 10 req/s policy)
     const profiles: Array<SecSubmissionProfile | SecCompanyTickerRow> = [];
-    for (let i = 0; i < pageSlice.length; i += 3) {
+    for (let i = 0; i < pageSlice.length; i += 4) {
       if (context.signal.aborted) break;
-      const chunk = pageSlice.slice(i, i + 3);
+      const chunk = pageSlice.slice(i, i + 4);
       const chunkResults = await Promise.all(
         chunk.map(async (row) => {
           try {
@@ -363,7 +373,7 @@ export class UsSecEdgarConnector implements IConnector {
     const postalFilter = request.postalCode?.trim().toLowerCase();
     const industryFilter = (request.industry || request.category || request.businessType || '').trim().toLowerCase();
 
-    const normalized = profiles
+    const baseNormalized = profiles
       .map((item) => this.normalizeResult(item, retrievedAt))
       .filter((r): r is StandardizedConnectorResult => r !== null)
       .filter((r) => {
@@ -377,14 +387,25 @@ export class UsSecEdgarConnector implements IConnector {
         if (postalFilter && !(r.company.address?.postalCode || '').toLowerCase().startsWith(postalFilter)) {
           return false;
         }
-        if (industryFilter && !(r.company.industry || '').toLowerCase().includes(industryFilter)) {
-          return false;
-        }
         return true;
       });
 
+    let normalized = baseNormalized;
+    if (industryFilter) {
+      const indMatched = baseNormalized.filter((r) =>
+        `${r.company.industry || ''} ${r.company.companyName || ''}`.toLowerCase().includes(industryFilter)
+      );
+      if (indMatched.length > 0 || /^\d{4}$/.test(industryFilter)) {
+        normalized = indMatched;
+      } else if (baseNormalized.length > 0) {
+        notes.push(
+          `SEC EDGAR uses formal 4-digit SIC labels; industry filter "${industryFilter}" did not match SIC wording so ${baseNormalized.length} matching SEC issuer(s) were preserved.`
+        );
+      }
+    }
+
     return {
-      results: normalized,
+      results: normalized.slice(0, pageSize),
       pagination: {
         page,
         pageSize,

@@ -8,7 +8,7 @@ const { Pool } = pg;
 
 export const DEFAULT_DB_POOL_MAX = Math.max(2, Math.min(30, parseInt(process.env.DB_POOL_MAX || '10', 10) || 10));
 export const DEFAULT_DB_IDLE_TIMEOUT_MS = Math.max(5000, parseInt(process.env.DB_IDLE_TIMEOUT_MS || '30000', 10) || 30000);
-export const DEFAULT_DB_CONN_TIMEOUT_MS = Math.max(2000, parseInt(process.env.DB_CONN_TIMEOUT_MS || '6000', 10) || 6000);
+export const DEFAULT_DB_CONN_TIMEOUT_MS = Math.max(2000, parseInt(process.env.DB_CONN_TIMEOUT_MS || '12000', 10) || 12000);
 export const DEFAULT_DB_STATEMENT_TIMEOUT_MS = Math.max(
   2000,
   parseInt(process.env.DB_STATEMENT_TIMEOUT_MS || '15000', 10) || 15000
@@ -71,6 +71,8 @@ class DatabaseManager {
   private consecutiveFailures = 0;
   private reconnectAttempts = 0;
   private shutdownInitiated = false;
+  private inflightReconnect: Promise<boolean> | null = null;
+  private lastReconnectFailureAt = 0;
 
   constructor() {
     this.initPool();
@@ -282,6 +284,42 @@ class DatabaseManager {
 
   public isDbConnected(): boolean {
     return this.isConnected;
+  }
+
+  /**
+   * Ensures PostgreSQL is connected when configured, automatically waking up
+   * serverless instances (e.g. Neon scale-to-zero) after idle disconnects.
+   * Coalesces concurrent reconnect probes and applies a brief cooldown after failures.
+   */
+  public async ensureConnected(): Promise<boolean> {
+    if (this.isConnected && this.pool) {
+      return true;
+    }
+    if (!this.isConfigured() || this.shutdownInitiated) {
+      return false;
+    }
+    // Brief 3-second cooldown after a failed reconnect attempt to avoid hammering an unreachable host
+    if (Date.now() - this.lastReconnectFailureAt < 3000) {
+      return false;
+    }
+    if (this.inflightReconnect) {
+      return this.inflightReconnect;
+    }
+    this.inflightReconnect = (async () => {
+      try {
+        const res = await this.checkConnection(1, 500);
+        if (!res.connected) {
+          this.lastReconnectFailureAt = Date.now();
+        }
+        return res.connected;
+      } catch {
+        this.lastReconnectFailureAt = Date.now();
+        return false;
+      } finally {
+        this.inflightReconnect = null;
+      }
+    })();
+    return this.inflightReconnect;
   }
 
   public isConfigured(): boolean {

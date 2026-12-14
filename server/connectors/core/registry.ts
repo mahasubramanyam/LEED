@@ -1,5 +1,6 @@
 import {
   ConnectorCapability,
+  ConnectorDisplayStatus,
   ConnectorHealthReport,
   ConnectorHealthState,
   ConnectorMetadata,
@@ -103,15 +104,23 @@ export class ConnectorRegistry {
    */
   public computeHealthReport(connector: IConnector, state: ConnectorRuntimeState): ConnectorHealthReport {
     const meta = connector.getMetadata();
+    const withDisplay = (report: ConnectorHealthReport): ConnectorHealthReport => ({
+      ...report,
+      displayStatus: mapConnectorDisplayStatus(
+        report.healthState,
+        meta,
+        state.credentialStatus.configured
+      ),
+    });
 
     if (!state.enabled) {
-      return {
+      return withDisplay({
         connectorId: connector.id,
         healthState: 'disabled',
         operational: false,
         summary: `${meta.shortName} is disabled by owner configuration.`,
         rateLimit: state.rateLimitState,
-      };
+      });
     }
 
     // If database has encrypted credentials but CONNECTOR_ENCRYPTION_KEY is missing
@@ -119,7 +128,7 @@ export class ConnectorRegistry {
       state.credentialStatus.source === 'database_encrypted' &&
       !state.credentialStatus.encryptionKeyConfigured
     ) {
-      return {
+      return withDisplay({
         connectorId: connector.id,
         healthState: 'configuration_required',
         operational: false,
@@ -129,11 +138,11 @@ export class ConnectorRegistry {
         lastError: state.lastError,
         lastErrorCategory: 'configuration_error',
         rateLimit: state.rateLimitState,
-      };
+      });
     }
 
     if (meta.credentialRequirements.required && !state.credentialStatus.configured) {
-      return {
+      return withDisplay({
         connectorId: connector.id,
         healthState: 'authentication_required',
         operational: false,
@@ -144,11 +153,11 @@ export class ConnectorRegistry {
         lastError: state.lastError,
         lastErrorCategory: state.lastErrorCategory || 'missing_credentials',
         rateLimit: state.rateLimitState,
-      };
+      });
     }
 
     if (state.lastErrorCategory === 'configuration_error') {
-      return {
+      return withDisplay({
         connectorId: connector.id,
         healthState: 'configuration_required',
         operational: false,
@@ -158,14 +167,14 @@ export class ConnectorRegistry {
         lastError: state.lastError,
         lastErrorCategory: state.lastErrorCategory,
         rateLimit: state.rateLimitState,
-      };
+      });
     }
 
     if (
       state.lastErrorCategory === 'authentication_failure' ||
       state.lastErrorCategory === 'authorization_failure'
     ) {
-      return {
+      return withDisplay({
         connectorId: connector.id,
         healthState: 'authentication_required',
         operational: false,
@@ -175,11 +184,11 @@ export class ConnectorRegistry {
         lastError: state.lastError,
         lastErrorCategory: state.lastErrorCategory,
         rateLimit: state.rateLimitState,
-      };
+      });
     }
 
     if (state.lastErrorCategory === 'rate_limited' && state.consecutiveFailures > 0) {
-      return {
+      return withDisplay({
         connectorId: connector.id,
         healthState: 'rate_limited',
         operational: false,
@@ -189,7 +198,7 @@ export class ConnectorRegistry {
         lastError: state.lastError,
         lastErrorCategory: state.lastErrorCategory,
         rateLimit: state.rateLimitState,
-      };
+      });
     }
 
     if (
@@ -198,7 +207,7 @@ export class ConnectorRegistry {
         (state.lastErrorCategory === 'provider_unavailable' ||
           state.lastErrorCategory === 'network_failure'))
     ) {
-      return {
+      return withDisplay({
         connectorId: connector.id,
         healthState: 'temporarily_unavailable',
         operational: false,
@@ -208,11 +217,11 @@ export class ConnectorRegistry {
         lastError: state.lastError,
         lastErrorCategory: state.lastErrorCategory,
         rateLimit: state.rateLimitState,
-      };
+      });
     }
 
     if (state.consecutiveFailures > 0 || (state.lastValidation && !state.lastValidation.ok)) {
-      return {
+      return withDisplay({
         connectorId: connector.id,
         healthState: 'degraded',
         operational: false,
@@ -222,33 +231,60 @@ export class ConnectorRegistry {
         lastError: state.lastError,
         lastErrorCategory: state.lastErrorCategory,
         rateLimit: state.rateLimitState,
-      };
+      });
     }
 
-    // Never report operational solely from registration: require a verified connection test or successful run
-    if (!state.lastValidation && !state.lastSuccessAt && state.totalCalls === 0) {
-      return {
-        connectorId: connector.id,
-        healthState: 'not_tested',
-        operational: false,
-        summary: `${meta.shortName} is registered and configured, awaiting connection test or first execution.`,
-        rateLimit: state.rateLimitState,
-      };
-    }
+    const baseReport: ConnectorHealthReport =
+      !state.lastValidation && !state.lastSuccessAt && state.totalCalls === 0
+        ? {
+            connectorId: connector.id,
+            healthState: 'not_tested',
+            operational: false,
+            summary: `${meta.shortName} is available and ready, awaiting live connection test or first execution.`,
+            rateLimit: state.rateLimitState,
+          }
+        : {
+            connectorId: connector.id,
+            healthState: 'operational',
+            operational: true,
+            summary: state.lastValidation?.message || `${meta.shortName} verified live and operational.`,
+            checkedAt: state.lastValidation?.checkedAt,
+            lastSuccessAt: state.lastSuccessAt,
+            rateLimit: state.rateLimitState,
+          };
 
-    return {
-      connectorId: connector.id,
-      healthState: 'operational',
-      operational: true,
-      summary: state.lastValidation?.message || `${meta.shortName} verified operational.`,
-      checkedAt: state.lastValidation?.checkedAt,
-      lastSuccessAt: state.lastSuccessAt,
-      rateLimit: state.rateLimitState,
-    };
+    return withDisplay(baseReport);
   }
 }
 
 export const connectorRegistry = new ConnectorRegistry();
+
+export function mapConnectorDisplayStatus(
+  healthState: ConnectorHealthState,
+  meta?: Pick<ConnectorMetadata, 'accessMode' | 'credentialRequirements'>,
+  isConfigured?: boolean
+): ConnectorDisplayStatus {
+  if (healthState === 'disabled') return 'DISABLED';
+  if (meta?.accessMode === 'manual_portal') return 'RESTRICTED';
+  if (meta?.accessMode === 'offline_reference' && !isConfigured) {
+    return 'OFFLINE REFERENCE ONLY';
+  }
+  switch (healthState) {
+    case 'operational':
+      return 'LIVE';
+    case 'not_tested':
+      return 'AVAILABLE';
+    case 'authentication_required':
+      return 'AUTHENTICATION REQUIRED';
+    case 'configuration_required':
+    case 'rate_limited':
+    case 'temporarily_unavailable':
+    case 'degraded':
+      return 'ERROR';
+    default:
+      return 'AVAILABLE';
+  }
+}
 
 export function mapHealthStateToLegacyStatus(
   healthState: ConnectorHealthState

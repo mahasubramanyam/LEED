@@ -149,7 +149,7 @@ const CH_METADATA: ConnectorMetadata = {
       note: '600 reqs / 5 mins per API key (Companies House API policy)',
       waitOnLimit: false,
     },
-    defaultPageSize: 15,
+    defaultPageSize: 25,
     maxPageSize: 100,
     dedupeWindowMs: 5000,
   },
@@ -329,7 +329,7 @@ export class CompaniesHouseConnector implements IConnector {
       const cityFilter = request.city?.trim().toLowerCase();
       const postalFilter = request.postalCode?.trim().toLowerCase().replace(/\s+/g, '');
       const industryFilter = (request.industry || request.category || request.businessType || '').trim().toLowerCase();
-      const filtered = items.filter((item) => {
+      const baseFiltered = items.filter((item) => {
         if (cityFilter && !(item.address?.locality || item.address_snippet || '').toLowerCase().includes(cityFilter)) {
           return false;
         }
@@ -337,12 +337,23 @@ export class CompaniesHouseConnector implements IConnector {
           const itemPost = (item.address?.postal_code || item.address_snippet || '').toLowerCase().replace(/\s+/g, '');
           if (!itemPost.includes(postalFilter)) return false;
         }
-        if (industryFilter) {
-          const hay = `${item.description || ''} ${(item.sic_codes || []).join(' ')} ${item.company_type || ''}`.toLowerCase();
-          if (!hay.includes(industryFilter)) return false;
-        }
         return true;
       });
+
+      let filtered = baseFiltered;
+      if (industryFilter) {
+        const industryMatched = baseFiltered.filter((item) => {
+          const hay = `${item.description || ''} ${(item.sic_codes || []).join(' ')} ${item.company_type || ''}`.toLowerCase();
+          return hay.includes(industryFilter);
+        });
+        if (industryMatched.length > 0 || /^\d{4,5}$/.test(industryFilter)) {
+          filtered = industryMatched;
+        } else if (baseFiltered.length > 0) {
+          notes.push(
+            `UK Companies House /search/companies omits SIC text descriptions; industry filter "${industryFilter}" was not used to discard ${baseFiltered.length} matching UK companies.`
+          );
+        }
+      }
 
       const results = filtered
         .map((item) => this.normalizeItem(item, retrievedAt, true))

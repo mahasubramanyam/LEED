@@ -78,6 +78,7 @@ export interface PaginatedResultsOptions {
   page?: number;
   pageSize?: number;
   duplicateFilter?: 'all' | 'unique' | 'existing_crm' | 'ambiguous';
+  websiteFilter?: 'all' | 'without_website' | 'with_website';
   connectorId?: string;
   countryCode?: string;
   minConfidence?: number;
@@ -328,7 +329,8 @@ export class DiscoveryService {
       }
     }
 
-    // 2. Include global web search, business directories, and POI connectors when configured & relevant
+    // 2. Include global official registries (GLEIF), open directories (Wikidata), configured web search/directories,
+    //    and geo POI connectors in parallel so multi-source discovery maximizes real verified lead recall.
     for (const conn of searchable) {
       if (seen.has(conn.id)) continue;
       const meta = conn.getMetadata();
@@ -350,10 +352,24 @@ export class DiscoveryService {
         continue;
       }
 
+      const isOpenGlobalAuthoritativeOrDirectory =
+        !isCredentialGated &&
+        (meta.sourceCategory === 'government_registry' ||
+          meta.sourceCategory === 'business_directory' ||
+          meta.sourceCategory === 'maps_geo');
+      const isConfiguredGlobalSearchOrDirectory =
+        isCredentialGated &&
+        hasCredential &&
+        (meta.sourceCategory === 'search_engine' ||
+          meta.sourceCategory === 'business_directory' ||
+          meta.sourceCategory === 'maps_geo');
+
       const shouldIncludeGlobal =
         categoryFilter !== null ||
         selected.length === 0 ||
         !countryCode ||
+        isOpenGlobalAuthoritativeOrDirectory ||
+        isConfiguredGlobalSearchOrDirectory ||
         (meta.sourceCategory === 'maps_geo' && preferGeoPoi) ||
         ((meta.sourceCategory === 'search_engine' || meta.sourceCategory === 'business_directory') &&
           preferWebOrDirectory);
@@ -414,6 +430,7 @@ export class DiscoveryService {
           coordinates: req.coordinates || null,
           connectorIds: req.connectorIds || (req.connectorId ? [req.connectorId] : []),
           selectionMode: req.selectionMode || 'auto',
+          websiteFilter: req.websiteFilter || 'all',
           page: req.page || 1,
           pageSize: req.pageSize || 25,
           fetchAllPages: Boolean(req.fetchAllPages),
@@ -509,6 +526,15 @@ export class DiscoveryService {
         const taskStart = Date.now();
         const subRequestId = `${requestId}-${task.connector.id}-${Math.random().toString(36).slice(2, 5)}`;
 
+        const requestedTotalLimit =
+          typeof req.limit === 'number' && req.limit > 0 ? Math.min(500, req.limit) : 200;
+        const upstreamPageSize = Math.min(
+          meta.executionPolicy.maxPageSize || 100,
+          Math.max(
+            typeof req.pageSize === 'number' && req.pageSize > 0 ? req.pageSize : 50,
+            requestedTotalLimit >= 100 ? 100 : 50
+          )
+        );
         try {
           const outcome = await engine.executeSearch(
             task.connector,
@@ -526,13 +552,14 @@ export class DiscoveryService {
               radiusKm: req.radiusKm,
               coordinates: req.coordinates,
               page: typeof req.page === 'number' ? req.page : 1,
-              pageSize: typeof req.pageSize === 'number' ? req.pageSize : undefined,
+              pageSize: upstreamPageSize,
               fetchAllPages: Boolean(req.fetchAllPages),
               maxPages: typeof req.maxPages === 'number' ? req.maxPages : undefined,
               filters: {
                 ...(req.productsServices?.trim() ? { productsServices: req.productsServices.trim() } : {}),
                 ...(req.language?.trim() ? { language: req.language.trim() } : {}),
                 ...(req.companySize?.trim() ? { companySize: req.companySize.trim() } : {}),
+                ...(req.websiteFilter && req.websiteFilter !== 'all' ? { websiteFilter: req.websiteFilter } : {}),
               },
             },
             {
@@ -614,9 +641,10 @@ export class DiscoveryService {
 
       await runWithConcurrency(tasks, MAX_CONCURRENT_TASKS, controller.signal, executeTask);
 
-      // Automatic OSM fallback in auto mode if country-specific registry queries produced 0 results
+      // Automatic OSM supplementary fallback in auto mode when primary sources return sparse results (< 15)
       const isExplicit = req.selectionMode === 'manual' || Boolean(req.connectorId) || Boolean(req.connectorIds?.length);
-      if (!isExplicit && !controller.signal.aborted && rawLeads.length === 0) {
+      const targetRecallThreshold = Math.min(15, typeof req.limit === 'number' && req.limit > 0 ? req.limit : 25);
+      if (!isExplicit && !controller.signal.aborted && rawLeads.length < targetRecallThreshold) {
         const osmConn = registry.getById('conn-osm');
         const osmEnabled = configs['conn-osm']?.enabled ?? registry.isEnabled('conn-osm');
         if (osmConn && osmEnabled && !selectedConnectorIds.has('conn-osm')) {
@@ -631,15 +659,203 @@ export class DiscoveryService {
         }
       }
 
-      // Deduplicate identical external records returned across overlapping bulk queries
-      const uniqueByRecordId = new Map<string, CanonicalLead>();
+      // Merge exact cross-source duplicates (exact ID, exact official registry/LEI ID, exact corporate domain,
+      // or exact normalized company name + country + city) while preserving ambiguous matches separately for review.
+      const GENERIC_DOMAINS = new Set([
+        'facebook.com',
+        'linkedin.com',
+        'instagram.com',
+        'twitter.com',
+        'x.com',
+        'youtube.com',
+        'wikipedia.org',
+        'wikidata.org',
+        'github.com',
+      ]);
+      const trustRank = (lead: CanonicalLead): number => {
+        const ver = lead.customFields?.lastVerificationStatus || '';
+        if (ver === 'officially_verified') return 4;
+        if (ver === 'web_observed') return 3;
+        if (ver === 'directory_listed') return 2;
+        return 1;
+      };
+      const normalizeExactNameKey = (name: string): string =>
+        name
+          .toLowerCase()
+          .replace(/[^a-z0-9\s]/g, ' ')
+          .replace(/\b(as|asa|ltd|limited|inc|incorporated|corp|corporation|llc|llp|plc|gmbh|ag|sa|sas|sarl|pte|oy|oyj|ab|bv|nv|srl|spa|co|company)\b/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+
+      const buildExactKeys = (lead: CanonicalLead): string[] => {
+        const keys: string[] = [`id:${lead.id}`];
+        const cc = (lead.address?.countryCode || '').toUpperCase().trim();
+        if (lead.registrationNumber) {
+          const normReg = lead.registrationNumber.replace(/[^a-z0-9]/gi, '').toUpperCase();
+          if (normReg.length >= 6) {
+            keys.push(`reg:${lead.registrationType || cc}:${normReg}`);
+          }
+        }
+        for (const ident of lead.identifiers || []) {
+          const val = (ident.normalizedValue || ident.value || '').replace(/[^a-z0-9]/gi, '').toUpperCase();
+          if (val.length >= 6 && ident.type !== 'OSM_ID' && ident.type !== 'WIKIDATA_QID') {
+            keys.push(`ident:${ident.type}:${val}`);
+          }
+        }
+        const dom = (lead.domain || '').toLowerCase().replace(/^www\./, '').trim();
+        if (dom && dom.includes('.') && !GENERIC_DOMAINS.has(dom)) {
+          keys.push(`dom:${cc || 'ANY'}:${dom}`);
+        }
+        const normName = normalizeExactNameKey(lead.legalName || lead.companyName || '');
+        const normCity = (lead.address?.city || '').toLowerCase().trim();
+        if (normName.length >= 4 && cc && normCity) {
+          keys.push(`name_city:${cc}:${normName}:${normCity}`);
+        }
+        return keys;
+      };
+
+      const mergeTwoExactLeads = (a: CanonicalLead, b: CanonicalLead): CanonicalLead => {
+        const rankA = trustRank(a) * 1000 + (a.confidenceScore || 0);
+        const rankB = trustRank(b) * 1000 + (b.confidenceScore || 0);
+        const primary = rankA >= rankB ? a : b;
+        const secondary = rankA >= rankB ? b : a;
+
+        const mergedSources = [...(primary.sources || [])];
+        const seenSourceNames = new Set(mergedSources.map((s) => `${s.providerId || s.sourceName}|${s.url || ''}`));
+        for (const s of secondary.sources || []) {
+          const sk = `${s.providerId || s.sourceName}|${s.url || ''}`;
+          if (!seenSourceNames.has(sk)) {
+            seenSourceNames.add(sk);
+            mergedSources.push(s);
+          }
+        }
+
+        const mergedIdentifiers = [...(primary.identifiers || [])];
+        const seenIdents = new Set(
+          mergedIdentifiers.map((i) => `${i.type}:${(i.normalizedValue || i.value).toUpperCase()}`)
+        );
+        for (const ident of secondary.identifiers || []) {
+          const ik = `${ident.type}:${(ident.normalizedValue || ident.value).toUpperCase()}`;
+          if (!seenIdents.has(ik)) {
+            seenIdents.add(ik);
+            mergedIdentifiers.push(ident);
+          }
+        }
+
+        const mergedSignals = Array.from(
+          new Set([
+            ...(primary.confidenceSignals || []),
+            ...(secondary.confidenceSignals || []),
+            ...(mergedSources.length > 1
+              ? [`Corroborated across ${mergedSources.length} independent sources`]
+              : []),
+          ])
+        );
+
+        const mergedConfidence = Math.min(
+          99,
+          Math.max(primary.confidenceScore || 0, secondary.confidenceScore || 0) +
+            (mergedSources.length > (primary.sources?.length || 1) ? 4 : 0)
+        );
+
+        return {
+          ...primary,
+          website: primary.website || secondary.website,
+          domain: primary.domain || secondary.domain,
+          email: primary.email || secondary.email,
+          phone: primary.phone || secondary.phone,
+          phoneNormalized: primary.phoneNormalized || secondary.phoneNormalized,
+          registrationNumber: primary.registrationNumber || secondary.registrationNumber,
+          registrationType: primary.registrationType || secondary.registrationType,
+          coordinates: primary.coordinates || secondary.coordinates,
+          industry:
+            primary.industry && primary.industry !== 'Business' && primary.industry !== 'General Business'
+              ? primary.industry
+              : secondary.industry || primary.industry,
+          address: primary.address
+            ? {
+                ...primary.address,
+                street: primary.address.street || secondary.address?.street,
+                city: primary.address.city || secondary.address?.city,
+                region: primary.address.region || secondary.address?.region,
+                postalCode: primary.address.postalCode || secondary.address?.postalCode,
+                formattedAddress: primary.address.formattedAddress || secondary.address?.formattedAddress,
+              }
+            : secondary.address,
+          sources: mergedSources,
+          identifiers: mergedIdentifiers,
+          confidenceSignals: mergedSignals,
+          confidenceScore: mergedConfidence,
+        };
+      };
+
+      const getProviderIds = (lead: CanonicalLead): Set<string> => {
+        const ids = new Set<string>();
+        if (lead.customFields?.lastConnectorId) {
+          ids.add(`conn:${String(lead.customFields.lastConnectorId).toLowerCase()}`);
+        }
+        for (const s of lead.sources || []) {
+          if (s.sourceName) {
+            ids.add(`src:${s.sourceName.trim().toLowerCase()}`);
+          }
+        }
+        return ids;
+      };
+
+      const sharesProvider = (a: CanonicalLead, b: CanonicalLead): boolean => {
+        const pA = getProviderIds(a);
+        const pB = getProviderIds(b);
+        if (pA.size === 0 || pB.size === 0) return false;
+        for (const id of pA) {
+          if (pB.has(id)) return true;
+        }
+        return false;
+      };
+
+      const canonicalLeads: CanonicalLead[] = [];
+      const keyToLeadIndices = new Map<string, number[]>();
+
+      const indexLeadKeys = (keys: string[], idx: number) => {
+        for (const k of keys) {
+          const list = keyToLeadIndices.get(k);
+          if (!list) {
+            keyToLeadIndices.set(k, [idx]);
+          } else if (!list.includes(idx)) {
+            list.push(idx);
+          }
+        }
+      };
+
       for (const lead of rawLeads) {
-        if (!uniqueByRecordId.has(lead.id)) {
-          uniqueByRecordId.set(lead.id, lead);
+        const keys = buildExactKeys(lead);
+        let existingIdx: number | undefined;
+        for (const k of keys) {
+          const candidates = keyToLeadIndices.get(k);
+          if (!candidates) continue;
+          const isExactIdKey = k.startsWith('id:');
+          for (const candidateIdx of candidates) {
+            if (isExactIdKey || !sharesProvider(canonicalLeads[candidateIdx], lead)) {
+              existingIdx = candidateIdx;
+              break;
+            }
+          }
+          if (existingIdx !== undefined) break;
+        }
+        if (existingIdx !== undefined) {
+          const merged = mergeTwoExactLeads(canonicalLeads[existingIdx], lead);
+          canonicalLeads[existingIdx] = merged;
+          indexLeadKeys(buildExactKeys(merged), existingIdx);
+        } else {
+          const nextIdx = canonicalLeads.length;
+          canonicalLeads.push(lead);
+          indexLeadKeys(keys, nextIdx);
         }
       }
-      let leads = Array.from(uniqueByRecordId.values()).sort(
-        (a, b) => (b.confidenceScore || 0) - (a.confidenceScore || 0)
+
+      let leads = canonicalLeads.sort(
+        (a, b) =>
+          (b.sources?.length || 1) - (a.sources?.length || 1) ||
+          (b.confidenceScore || 0) - (a.confidenceScore || 0)
       );
 
       if (req.verificationFilter && req.verificationFilter !== 'all') {
@@ -653,7 +869,13 @@ export class DiscoveryService {
             return status === 'web_observed' || Boolean(l.webMetadata?.inspectedAt);
           }
           if (req.verificationFilter === 'directory_listed') {
-            return status === 'directory_listed' || cat === 'conn-wikidata' || cat === 'conn-osm' || cat === 'conn-opencorporates';
+            return (
+              status === 'directory_listed' ||
+              cat === 'conn-wikidata' ||
+              cat === 'conn-osm' ||
+              cat === 'conn-google-places' ||
+              cat === 'conn-opencorporates'
+            );
           }
           if (req.verificationFilter === 'search_engine') {
             return cat === 'conn-brave-search' || cat === 'conn-google-cse';
@@ -662,8 +884,25 @@ export class DiscoveryService {
         });
       }
 
+      if (req.websiteFilter === 'without_website') {
+        const noWebsiteLeads = leads.filter((l) => !l.website && !l.domain);
+        const confirmedNoWebsite = noWebsiteLeads.filter(
+          (l) => l.customFields?.websitePresence !== 'unknown_not_provided'
+        );
+        // Prefer sources that explicitly check website presence (Google Maps Places, Nominatim, registries)
+        // so Photon-only hits (which never expose website tags) do not create false "no website" claims.
+        leads = confirmedNoWebsite.length > 0 ? confirmedNoWebsite : noWebsiteLeads;
+        leads.sort((a, b) => {
+          const aConfirmed = a.customFields?.websitePresence === 'no_website_listed' ? 1 : 0;
+          const bConfirmed = b.customFields?.websitePresence === 'no_website_listed' ? 1 : 0;
+          return bConfirmed - aConfirmed || (b.confidenceScore || 0) - (a.confidenceScore || 0);
+        });
+      } else if (req.websiteFilter === 'with_website') {
+        leads = leads.filter((l) => Boolean(l.website || l.domain));
+      }
+
       if (typeof req.limit === 'number' && req.limit > 0) {
-        leads = leads.slice(0, Math.min(250, req.limit));
+        leads = leads.slice(0, Math.min(500, req.limit));
       }
 
       const dedupeAnalysis = detectDiscoveryDuplicates(leads, existingCrmLeads);
@@ -692,6 +931,7 @@ export class DiscoveryService {
         language: req.language?.trim() || undefined,
         sourceCategories: req.sourceCategories?.length ? req.sourceCategories : undefined,
         verificationFilter: req.verificationFilter || undefined,
+        websiteFilter: req.websiteFilter && req.websiteFilter !== 'all' ? req.websiteFilter : undefined,
         radiusKm: req.radiusKm,
         coordinates: req.coordinates,
         regionSupportedByConnector,
@@ -723,6 +963,10 @@ export class DiscoveryService {
       const pageSize = Math.min(100, Math.max(1, req.pageSize || 25));
       const paged = this.sliceSessionPage(session, { page, pageSize });
 
+      const gmpQuotaExceeded = errorDetails.some(
+        (ed) => ed.connectorId === 'conn-google-places' && ed.category === 'rate_limited'
+      );
+
       return {
         searchId,
         requestId,
@@ -743,6 +987,7 @@ export class DiscoveryService {
         providerNote: notes.join(' '),
         abnLookupInfo,
         appliedFilters,
+        gmpQuotaExceeded: gmpQuotaExceeded || undefined,
         cancelled: controller.signal.aborted || undefined,
         durationMs,
       };
@@ -808,6 +1053,14 @@ export class DiscoveryService {
         }
         return true;
       });
+    }
+
+    if (options.websiteFilter === 'without_website') {
+      const noWeb = list.filter((l) => !l.website && !l.domain);
+      const confirmed = noWeb.filter((l) => l.customFields?.websitePresence !== 'unknown_not_provided');
+      list = confirmed.length > 0 ? confirmed : noWeb;
+    } else if (options.websiteFilter === 'with_website') {
+      list = list.filter((l) => Boolean(l.website || l.domain));
     }
 
     if (options.connectorId) {

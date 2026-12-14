@@ -310,6 +310,9 @@ function checkStorageEngine() {
 
 // System Health & Public Readiness (minimal non-sensitive payload; full diagnostics live behind requireOwnerAuth)
 app.get('/api/status', async (_req: Request, res: Response) => {
+  if (dbManager.isConfigured() && !dbManager.isDbConnected()) {
+    await dbManager.ensureConnected().catch(() => false);
+  }
   const isDbReady = dbManager.isDbConnected();
   const initialized = await ownerService.isOwnerInitialized().catch(() => false);
 
@@ -339,6 +342,17 @@ app.get('/api/auth/csrf', (req: Request, res: Response) => {
 // Owner Setup Status Check (Public)
 app.get('/api/auth/setup-status', async (req: Request, res: Response) => {
   try {
+    if (dbManager.isConfigured() && !dbManager.isDbConnected()) {
+      await dbManager.ensureConnected();
+    }
+    if (dbManager.isConfigured() && !dbManager.isDbConnected()) {
+      res.status(503).json({
+        error: 'Database is configured but not connected. Verify DATABASE_URL and database status.',
+        databaseConnected: false,
+        mode: 'single-owner',
+      });
+      return;
+    }
     const initialized = await ownerService.isOwnerInitialized();
     res.json({
       initialized,
@@ -2064,6 +2078,10 @@ protectedApi.get('/discovery/results/:searchId', (req: Request, res: Response) =
   const page = req.query.page ? parseInt(String(req.query.page), 10) : 1;
   const pageSize = req.query.pageSize ? parseInt(String(req.query.pageSize), 10) : 25;
   const duplicateFilter = (req.query.duplicateFilter as any) || 'all';
+  const websiteFilter =
+    req.query.websiteFilter === 'without_website' || req.query.websiteFilter === 'with_website'
+      ? req.query.websiteFilter
+      : 'all';
   const connectorId = req.query.connectorId ? String(req.query.connectorId) : undefined;
   const countryCode = req.query.countryCode ? String(req.query.countryCode) : undefined;
   const minConfidence = req.query.minConfidence ? parseInt(String(req.query.minConfidence), 10) : undefined;
@@ -2073,6 +2091,7 @@ protectedApi.get('/discovery/results/:searchId', (req: Request, res: Response) =
     page,
     pageSize,
     duplicateFilter,
+    websiteFilter,
     connectorId,
     countryCode,
     minConfidence,

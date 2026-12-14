@@ -38,17 +38,17 @@ export function clearSessionCookie(res: Response): void {
 }
 
 export async function requireOwnerAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
-  // Extract token from HTTP-only cookie first, then fallback to Authorization header
-  let rawToken: string | undefined = req.cookies?.[SESSION_COOKIE_NAME];
-
-  if (!rawToken) {
-    const authHeader = req.headers['authorization'];
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      rawToken = authHeader.substring(7).trim();
-    }
+  // Extract both HTTP-only cookie and Authorization Bearer token so a stale cookie
+  // never blocks a valid fresh Bearer session token (e.g. in partitioned iframe contexts).
+  const cookieToken: string | undefined = req.cookies?.[SESSION_COOKIE_NAME]?.trim() || undefined;
+  let bearerToken: string | undefined;
+  const authHeader = req.headers['authorization'];
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const parsed = authHeader.substring(7).trim();
+    if (parsed) bearerToken = parsed;
   }
 
-  if (!rawToken) {
+  if (!cookieToken && !bearerToken) {
     res.status(401).json({
       error: 'Authentication required. Please log in as owner.',
       code: 'UNAUTHORIZED',
@@ -57,9 +57,27 @@ export async function requireOwnerAuth(req: Request, res: Response, next: NextFu
   }
 
   try {
-    const session = await validateSession(rawToken);
-    if (!session) {
-      clearSessionCookie(res);
+    let activeToken: string | undefined;
+    let session = null;
+
+    if (cookieToken) {
+      session = await validateSession(cookieToken);
+      if (session) {
+        activeToken = cookieToken;
+      }
+    }
+
+    if (!session && bearerToken && bearerToken !== cookieToken) {
+      session = await validateSession(bearerToken);
+      if (session) {
+        activeToken = bearerToken;
+        // Repair stale/missing session cookie to match the valid active session
+        setSessionCookie(res, bearerToken);
+      }
+    }
+
+    if (!session || !activeToken) {
+      if (cookieToken) clearSessionCookie(res);
       res.status(401).json({
         error: 'Session expired or invalidated. Please log in again.',
         code: 'SESSION_EXPIRED',
@@ -78,7 +96,7 @@ export async function requireOwnerAuth(req: Request, res: Response, next: NextFu
     }
 
     req.owner = owner;
-    req.sessionToken = rawToken;
+    req.sessionToken = activeToken;
     next();
   } catch (err) {
     console.error('[Auth Middleware] Error verifying owner session:', err);

@@ -3,6 +3,12 @@ import { Sidebar } from './components/Sidebar.tsx';
 import { TopBar } from './components/TopBar.tsx';
 import { DashboardView } from './components/DashboardView.tsx';
 import { AuthModal } from './components/AuthModal.tsx';
+import {
+  apiFetch as sharedApiFetch,
+  setSessionToken,
+  getSessionToken,
+  clearSessionToken,
+} from './utils/apiFetch.ts';
 
 // Phase 17: Route-level & modal-level code splitting to slash initial entry bundle size
 const DiscoveryEngine = lazy(() =>
@@ -104,7 +110,11 @@ export default function App() {
 
   // Sidebar collapse state
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
-    return localStorage.getItem('leed_sidebar_collapsed') === 'true';
+    try {
+      return localStorage.getItem('leed_sidebar_collapsed') === 'true';
+    } catch {
+      return false;
+    }
   });
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -115,6 +125,7 @@ export default function App() {
   const [authModalMode, setAuthModalMode] = useState<'setup' | 'login' | 'change_password'>('login');
   const [storageEngine, setStorageEngine] = useState<'postgresql' | 'json_store'>('postgresql');
   const [isDbConnected, setIsDbConnected] = useState<boolean>(false);
+  const [dbUnavailableError, setDbUnavailableError] = useState<string | null>(null);
 
   const [selectedLeadForDetail, setSelectedLeadForDetail] = useState<CanonicalLead | null>(null);
   const [selectedPersonIdForDrawer, setSelectedPersonIdForDrawer] = useState<string | null>(null);
@@ -126,6 +137,13 @@ export default function App() {
   const [outreachLaunchContext, setOutreachLaunchContext] = useState<OutreachLaunchContext | null>(null);
   const [aiAvailable, setAiAvailable] = useState(true);
   const [isLoading, setIsLoading] = useState(true);
+  const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
+
+  useEffect(() => {
+    const onQuotaExceeded = () => setGmpQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
+    return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
+  }, []);
 
   const openAiAgent = useCallback((ctx: AiAgentLaunchContext) => {
     setSelectedLeadForDetail(null);
@@ -164,43 +182,21 @@ export default function App() {
   const toggleSidebar = () => {
     setSidebarCollapsed((prev) => {
       const next = !prev;
-      localStorage.setItem('leed_sidebar_collapsed', String(next));
+      try {
+        localStorage.setItem('leed_sidebar_collapsed', String(next));
+      } catch {
+        // Ignore storage quota / privacy mode errors
+      }
       return next;
     });
   };
 
-  // Helper to extract CSRF token cookie
-  const getCsrfToken = (): string => {
-    const match = document.cookie.match(/leed_csrf=([^;]+)/);
-    return match ? match[1] : '';
-  };
-
   // Central authenticated API fetch helper
   const apiFetch = useCallback(async (url: string, options: RequestInit = {}): Promise<Response> => {
-    const headers = new Headers(options.headers || {});
-    const method = (options.method || 'GET').toUpperCase();
-
-    // Attach Bearer token if present for cross-origin iframe resilience
-    const token = localStorage.getItem('leed_session_token');
-    if (token && !headers.has('Authorization')) {
-      headers.set('Authorization', `Bearer ${token}`);
-    }
-
-    if (['POST', 'PUT', 'DELETE', 'PATCH'].includes(method)) {
-      const csrf = getCsrfToken();
-      if (csrf && !headers.has('x-leed-csrf-token')) {
-        headers.set('x-leed-csrf-token', csrf);
-      }
-    }
-
-    const response = await fetch(url, {
-      ...options,
-      headers,
-      credentials: 'include',
-    });
+    const response = await sharedApiFetch(url, options);
 
     if (response.status === 401 && !url.includes('/api/auth/')) {
-      localStorage.removeItem('leed_session_token');
+      clearSessionToken();
       setIsAuthenticated(false);
       setAuthModalMode('login');
       setAuthModalOpen(true);
@@ -213,6 +209,7 @@ export default function App() {
   const checkAuthAndLoad = useCallback(async () => {
     try {
       setIsLoading(true);
+      setDbUnavailableError(null);
 
       // 1. Fetch system & setup status
       const [setupRes, statusRes] = await Promise.all([
@@ -220,12 +217,22 @@ export default function App() {
         fetch('/api/status', { credentials: 'include' }),
       ]);
 
-      const setupData = await setupRes.json();
-      const statusData = await statusRes.json();
+      const setupData = await setupRes.json().catch(() => ({}));
+      const statusData = await statusRes.json().catch(() => ({}));
 
       setStorageEngine(statusData.storageEngine || 'postgresql');
       setIsDbConnected(!!statusData.databaseConnected);
       setAiAvailable(statusData.aiEngineAvailable ?? true);
+
+      if (setupRes.status === 503 || setupData.databaseConnected === false) {
+        setDbUnavailableError(
+          setupData.error ||
+            'Database is configured but not connected. Verify DATABASE_URL and database status in your hosting environment.'
+        );
+        setAuthModalOpen(false);
+        setIsLoading(false);
+        return;
+      }
 
       // If owner account is not yet initialized, show setup modal
       if (!setupData.initialized) {
@@ -235,11 +242,11 @@ export default function App() {
         return;
       }
 
-      // 2. Check current session with both Cookie and Bearer authorization
-      const storedToken = localStorage.getItem('leed_session_token');
+      // 2. Check current session with HttpOnly Cookie and in-memory Bearer token
+      const activeToken = getSessionToken();
       const authHeaders: Record<string, string> = {};
-      if (storedToken) {
-        authHeaders['Authorization'] = `Bearer ${storedToken}`;
+      if (activeToken) {
+        authHeaders['Authorization'] = `Bearer ${activeToken}`;
       }
 
       const meRes = await fetch('/api/auth/me', {
@@ -253,13 +260,16 @@ export default function App() {
         setAuthModalOpen(false);
         await fetchAllData();
       } else {
-        localStorage.removeItem('leed_session_token');
+        clearSessionToken();
         setIsAuthenticated(false);
         setAuthModalMode('login');
         setAuthModalOpen(true);
       }
     } catch (err) {
       console.error('Failed to initialize application', err);
+      setIsAuthenticated(false);
+      setAuthModalMode('login');
+      setAuthModalOpen(true);
     } finally {
       setIsLoading(false);
     }
@@ -326,7 +336,7 @@ export default function App() {
   // Auth Handlers
   const handleAuthSuccess = (ownerProfile: OwnerProfile, token?: string) => {
     if (token) {
-      localStorage.setItem('leed_session_token', token);
+      setSessionToken(token);
     }
     setOwner(ownerProfile);
     setIsAuthenticated(true);
@@ -340,7 +350,7 @@ export default function App() {
     } catch (err) {
       console.error('Logout error:', err);
     }
-    localStorage.removeItem('leed_session_token');
+    clearSessionToken();
     setOwner(null);
     setIsAuthenticated(false);
     setAuthModalMode('login');
@@ -691,6 +701,22 @@ export default function App() {
 
       {/* Main Application Shell */}
       <div className="flex-1 flex flex-col min-w-0 min-h-screen">
+        {gmpQuotaExceeded && (
+          <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
+            <span>
+              Google Maps Platform quota reached. If you are the app owner, visit{' '}
+              <a
+                href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="underline font-semibold text-amber-950 hover:text-amber-800"
+              >
+                maps developer site
+              </a>{' '}
+              for instructions to update your account.
+            </span>
+          </div>
+        )}
         {/* Top Navigation Bar */}
         <TopBar
           currentTab={currentTab}
@@ -962,9 +988,35 @@ export default function App() {
         )}
       </Suspense>
 
+      {/* Database Connection Unavailable Recovery Overlay */}
+      {dbUnavailableError && !isAuthenticated && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#240202]/80 backdrop-blur-xs">
+          <div className="w-full max-w-md bg-white dark:bg-[#440303] border border-[#DFCECE] dark:border-[#8C2828] rounded-2xl shadow-2xl overflow-hidden">
+            <div className="bg-gradient-to-r from-[#440303] via-[#690303] to-[#910303] px-6 py-5 text-white text-center">
+              <h2 className="text-xl font-extrabold tracking-tight">Database Not Connected</h2>
+              <p className="text-xs text-[#FAF0F0] mt-1">
+                LEED could not reach its configured PostgreSQL database.
+              </p>
+            </div>
+            <div className="p-6 space-y-4">
+              <p className="text-xs font-medium text-[#910303] dark:text-[#FFE0DF] bg-[#FFF1F1] dark:bg-[#2A0303] border border-[#E52825] rounded-lg p-3">
+                {dbUnavailableError}
+              </p>
+              <button
+                type="button"
+                onClick={() => checkAuthAndLoad()}
+                className="w-full py-2.5 px-4 bg-[#B30303] hover:bg-[#910303] text-white text-sm font-bold rounded-lg shadow-sm transition-colors"
+              >
+                Retry Database Connection
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Owner Setup / Login / Change Password Modal */}
       <AuthModal
-        isOpen={authModalOpen}
+        isOpen={authModalOpen && !dbUnavailableError}
         mode={authModalMode}
         onClose={isAuthenticated ? () => setAuthModalOpen(false) : undefined}
         onSuccess={handleAuthSuccess}

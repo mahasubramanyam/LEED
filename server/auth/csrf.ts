@@ -25,16 +25,23 @@ export function setCsrfCookie(res: Response, token: string): void {
   } as any);
 }
 
+function normalizeHost(rawHost: string | null | undefined): string | null {
+  if (!rawHost) return null;
+  const trimmed = rawHost.trim().toLowerCase();
+  if (!trimmed) return null;
+  return trimmed.replace(/:(80|443)$/, '');
+}
+
 function extractHostHeader(value: string | string[] | undefined): string | null {
   if (!value) return null;
   const raw = Array.isArray(value) ? value[0] : value;
   const first = raw.split(',')[0]?.trim().toLowerCase();
-  return first || null;
+  return normalizeHost(first);
 }
 
 /**
- * Validates Origin/Referer headers against Host (and trusted proxy X-Forwarded-Host)
- * headers to block cross-origin requests even behind reverse proxies like Nginx/Cloud Run.
+ * Validates Origin/Referer headers against Host (and trusted proxy X-Forwarded-Host / APP_URL)
+ * headers to block cross-origin requests even behind reverse proxies like Nginx/Cloud Run/Render.
  */
 export function validateSameOrigin(req: Request): boolean {
   const origin = req.headers['origin'];
@@ -56,12 +63,24 @@ export function validateSameOrigin(req: Request): boolean {
     if (forwardedHost) {
       allowedHosts.add(forwardedHost);
     }
+    const configuredAppUrl = process.env.APP_URL?.trim();
+    if (configuredAppUrl) {
+      try {
+        const parsedAppUrl = new URL(configuredAppUrl);
+        if (parsedAppUrl.protocol === 'http:' || parsedAppUrl.protocol === 'https:') {
+          const appHost = normalizeHost(parsedAppUrl.host);
+          if (appHost) allowedHosts.add(appHost);
+        }
+      } catch {
+        // Ignore malformed APP_URL
+      }
+    }
   }
 
   if (origin) {
     try {
-      const originHost = new URL(origin).host.toLowerCase();
-      if (!allowedHosts.has(originHost)) return false;
+      const originHost = normalizeHost(new URL(origin).host);
+      if (!originHost || !allowedHosts.has(originHost)) return false;
     } catch {
       return false;
     }
@@ -69,8 +88,8 @@ export function validateSameOrigin(req: Request): boolean {
 
   if (referer) {
     try {
-      const refererHost = new URL(referer).host.toLowerCase();
-      if (!allowedHosts.has(refererHost)) return false;
+      const refererHost = normalizeHost(new URL(referer).host);
+      if (!refererHost || !allowedHosts.has(refererHost)) return false;
     } catch {
       return false;
     }

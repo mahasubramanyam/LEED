@@ -33,6 +33,7 @@ import {
 import { EnrichmentProvidersSection } from './EnrichmentProvidersSection.tsx';
 import { PerformanceDiagnosticsPanel } from './PerformanceDiagnosticsPanel.tsx';
 import { FeatureBanner, SegmentedTabs } from './ui/SunsetUI.tsx';
+import { setSessionToken } from '../utils/apiFetch.ts';
 
 interface OwnerProfile {
   id: string;
@@ -483,7 +484,7 @@ export function OwnerControlCentre({
         setPasswordError(data.error || 'Password update failed');
       } else {
         if (data.token) {
-          localStorage.setItem('leed_session_token', data.token);
+          setSessionToken(data.token);
         }
         setPasswordSuccess(true);
         setCurrentPassword('');

@@ -479,6 +479,14 @@ export interface ConnectorStatus {
   capabilities?: ConnectorCapability[];
   status: 'healthy' | 'configured' | 'unconfigured' | 'degraded' | 'rate_limited';
   healthState?: ConnectorHealthState;
+  displayStatus?:
+    | 'LIVE'
+    | 'AVAILABLE'
+    | 'AUTHENTICATION REQUIRED'
+    | 'RESTRICTED'
+    | 'OFFLINE REFERENCE ONLY'
+    | 'ERROR'
+    | 'DISABLED';
   operational?: boolean;
   healthSummary?: string;
   authType: 'none_open' | 'api_key' | 'environment' | 'basic_auth' | 'oauth2';
@@ -598,10 +606,12 @@ export interface DiscoverySearchResponse {
     language?: string;
     sourceCategories?: SourceCategory[];
     verificationFilter?: string;
+    websiteFilter?: 'all' | 'without_website' | 'with_website';
     radiusKm?: number;
     coordinates?: { lat: number; lon: number };
     regionSupportedByConnector: boolean;
   };
+  gmpQuotaExceeded?: boolean;
   coalesced?: boolean;
   cancelled?: boolean;
   durationMs: number;

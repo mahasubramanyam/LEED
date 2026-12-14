@@ -46,6 +46,15 @@ export type ConnectorHealthState =
   | 'disabled'
   | 'not_tested';
 
+export type ConnectorDisplayStatus =
+  | 'LIVE'
+  | 'AVAILABLE'
+  | 'AUTHENTICATION REQUIRED'
+  | 'RESTRICTED'
+  | 'OFFLINE REFERENCE ONLY'
+  | 'ERROR'
+  | 'DISABLED';
+
 export type ConnectorErrorCategory =
   | 'authentication_failure'
   | 'authorization_failure'
@@ -296,6 +305,7 @@ export interface ConnectorRuntimeState {
 export interface ConnectorHealthReport {
   connectorId: string;
   healthState: ConnectorHealthState;
+  displayStatus?: ConnectorDisplayStatus;
   operational: boolean;
   summary: string;
   checkedAt?: string;

@@ -10,6 +10,7 @@ import { FrSireneConnector } from './adapters/frSireneAdapter.js';
 import { GeminiConnector } from './adapters/geminiAdapter.js';
 import { GleifConnector } from './adapters/gleifAdapter.js';
 import { GoogleCseConnector } from './adapters/googleSearchAdapter.js';
+import { GooglePlacesConnector } from './adapters/googlePlacesAdapter.js';
 import { HunterEmailConnector } from './adapters/hunterEmailAdapter.js';
 import { IeCroConnector } from './adapters/ieCroAdapter.js';
 import { JpNtaConnector } from './adapters/jpNtaAdapter.js';
@@ -26,7 +27,12 @@ import { WikidataConnector } from './adapters/wikidataAdapter.js';
 import { ZeroBounceEmailConnector } from './adapters/zeroBounceEmailAdapter.js';
 import { credentialManager, CredentialManager } from './core/credentialManager.js';
 import { connectorExecutionEngine, ConnectorExecutionEngine } from './core/executionEngine.js';
-import { connectorRegistry, ConnectorRegistry, mapHealthStateToLegacyStatus } from './core/registry.js';
+import {
+  connectorRegistry,
+  ConnectorRegistry,
+  mapConnectorDisplayStatus,
+  mapHealthStateToLegacyStatus,
+} from './core/registry.js';
 import {
   ConnectorConfigRecord,
   ConnectorErrorCategory,
@@ -57,6 +63,7 @@ export function ensureConnectorsRegistered(registry: ConnectorRegistry = connect
     new NzCompaniesConnector(),
     new ChZefixConnector(),
     new IeCroConnector(),
+    new GooglePlacesConnector(),
     new OsmConnector(),
     new WikidataConnector(),
     new OpenCorporatesConnector(),
@@ -182,6 +189,9 @@ export async function buildUnifiedConnectorStatus(
     capabilities: meta.capabilities,
     status: mapHealthStateToLegacyStatus(health.healthState),
     healthState: health.healthState,
+    displayStatus:
+      health.displayStatus ||
+      mapConnectorDisplayStatus(health.healthState, meta, credentialStatus.configured),
     operational: health.operational,
     healthSummary: health.summary,
     authType: meta.credentialRequirements.authType,
@@ -286,6 +296,7 @@ export {
   NzCompaniesConnector,
   ChZefixConnector,
   IeCroConnector,
+  GooglePlacesConnector,
   OsmConnector,
   WikidataConnector,
   OpenCorporatesConnector,

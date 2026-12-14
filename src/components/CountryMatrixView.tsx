@@ -37,50 +37,50 @@ const SEVEN_STATE_META: Record<
   }
 > = {
   live_and_operational: {
-    label: 'Live & Operational',
-    shortLabel: 'Live',
+    label: 'LIVE / AVAILABLE',
+    shortLabel: 'Live / Avail.',
     badgeClass:
       'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800',
     dotClass: 'bg-emerald-500',
   },
   live_auth_required: {
-    label: 'Live (Auth Required)',
+    label: 'AUTHENTICATION REQUIRED',
     shortLabel: 'Auth Req.',
     badgeClass:
       'bg-blue-100 text-blue-800 dark:bg-blue-950/70 dark:text-blue-300 border border-blue-300 dark:border-blue-800',
     dotClass: 'bg-blue-500',
   },
   configuration_required: {
-    label: 'Configuration Required',
+    label: 'DISABLED / CONFIG REQ.',
     shortLabel: 'Config Req.',
     badgeClass:
       'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300 border border-amber-300 dark:border-amber-800',
     dotClass: 'bg-amber-500',
   },
   offline_reference_only: {
-    label: 'Offline Reference Only',
+    label: 'OFFLINE REFERENCE ONLY',
     shortLabel: 'Offline Ref.',
     badgeClass:
       'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300 border border-slate-300 dark:border-slate-700',
     dotClass: 'bg-slate-400',
   },
   public_access_unavailable: {
-    label: 'Public Access Unavailable',
+    label: 'RESTRICTED',
     shortLabel: 'Restricted',
     badgeClass:
       'bg-rose-100 text-rose-800 dark:bg-rose-950/70 dark:text-rose-300 border border-rose-300 dark:border-rose-800',
     dotClass: 'bg-rose-500',
   },
   not_implemented: {
-    label: 'Not Implemented',
+    label: 'RESTRICTED / NOT IMPLEMENTED',
     shortLabel: 'Unbuilt',
     badgeClass:
       'bg-violet-100 text-violet-800 dark:bg-violet-950/70 dark:text-violet-300 border border-violet-300 dark:border-violet-800',
     dotClass: 'bg-violet-500',
   },
   temporarily_unavailable: {
-    label: 'Temporarily Unavailable',
-    shortLabel: 'Temp. Down',
+    label: 'ERROR (TEMP. UNAVAILABLE)',
+    shortLabel: 'Error',
     badgeClass:
       'bg-orange-100 text-orange-800 dark:bg-orange-950/70 dark:text-orange-300 border border-orange-300 dark:border-orange-800',
     dotClass: 'bg-orange-500',

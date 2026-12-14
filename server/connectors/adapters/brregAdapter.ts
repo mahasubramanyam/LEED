@@ -93,7 +93,7 @@ const BRREG_METADATA: ConnectorMetadata = {
       note: '100% Free Open API (data.brreg.no), polite client throttling (30 req/min)',
       waitOnLimit: false,
     },
-    defaultPageSize: 20,
+    defaultPageSize: 25,
     maxPageSize: 100,
     dedupeWindowMs: 5000,
   },
@@ -176,9 +176,12 @@ export class BrregConnector implements IConnector {
 
     const pageOneBased = Math.max(1, request.page || 1);
     const pageZeroBased = pageOneBased - 1;
+    const requestedSize = request.city?.trim()
+      ? Math.max(50, request.pageSize || BRREG_METADATA.executionPolicy.defaultPageSize)
+      : request.pageSize || BRREG_METADATA.executionPolicy.defaultPageSize;
     const size = Math.min(
       BRREG_METADATA.executionPolicy.maxPageSize,
-      Math.max(1, request.pageSize || BRREG_METADATA.executionPolicy.defaultPageSize)
+      Math.max(1, requestedSize)
     );
 
     const url = new URL(`${BRREG_BASE}/enheter`);
@@ -236,7 +239,8 @@ export class BrregConnector implements IConnector {
     const postalFilter = request.postalCode?.trim().replace(/\s+/g, '').toLowerCase();
     const industryFilter = (request.industry || request.category || request.businessType || '').trim().toLowerCase();
 
-    const filtered = enheter.filter((e) => {
+    const notes: string[] = [];
+    const baseFiltered = enheter.filter((e) => {
       const addr = e.forretningsadresse || e.postadresse;
       if (cityFilter) {
         const city = addr?.poststed || '';
@@ -246,10 +250,6 @@ export class BrregConnector implements IConnector {
         const pCode = (addr?.postnummer || '').replace(/\s+/g, '').toLowerCase();
         if (pCode && !pCode.startsWith(postalFilter)) return false;
       }
-      if (industryFilter) {
-        const hay = `${e.naeringskode1?.beskrivelse || ''} ${e.naeringskode1?.kode || ''} ${e.organisasjonsform?.beskrivelse || ''} ${e.organisasjonsform?.kode || ''}`.toLowerCase();
-        if (!hay.includes(industryFilter)) return false;
-      }
       if (cleanDomainFilter) {
         const site = (e.hjemmeside || '').toLowerCase();
         if (!site.includes(cleanDomainFilter)) return false;
@@ -257,13 +257,27 @@ export class BrregConnector implements IConnector {
       return true;
     });
 
+    let filtered = baseFiltered;
+    if (industryFilter) {
+      const industryMatched = baseFiltered.filter((e) => {
+        const hay = `${e.naeringskode1?.beskrivelse || ''} ${e.naeringskode1?.kode || ''} ${e.organisasjonsform?.beskrivelse || ''} ${e.organisasjonsform?.kode || ''}`.toLowerCase();
+        return hay.includes(industryFilter);
+      });
+      if (industryMatched.length > 0 || /^\d{2}(\.\d{1,3})?$/.test(industryFilter)) {
+        filtered = industryMatched;
+      } else if (baseFiltered.length > 0) {
+        notes.push(
+          `Brreg NACE activity descriptions are published in Norwegian; English industry filter "${industryFilter}" did not match Norwegian NACE labels so ${baseFiltered.length} matching Norwegian entit(ies) were preserved.`
+        );
+      }
+    }
+
     const results = filtered
       .map((e) => this.normalizeResult(e, retrievedAt))
       .filter((r): r is StandardizedConnectorResult => r !== null);
 
     const totalItems = data.page?.totalElements ?? results.length;
     const totalPages = data.page?.totalPages ?? 1;
-    const notes: string[] = [];
     if (request.region?.trim()) {
       notes.push(
         `Brreg search endpoint filters by company name/org number (plus postnummer/city poststed) only; region "${request.region.trim()}" was not applied by the upstream registry.`
